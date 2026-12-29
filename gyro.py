@@ -162,7 +162,7 @@ def handle(m):
         release_all()
         return
 
-    dt = 0.0 if s.last_t is None else min(max(m["t"] - s.last_t, 0), 0.05)
+    dt = 0.0 if s.last_t is None else min(max(m["t"] - s.last_t, 0), 0.15)
     s.last_t = m["t"]
 
     for control, name in PHONE_KEYS.items():
@@ -204,7 +204,7 @@ def handle(m):
         pc.move_mouse(dx, dy)
 
     # tilt: hold Z / C until the game camera matches the phone
-    err = roll - s.roll0 - s.game_roll if m["on"] else 0.0
+    err = math.remainder(roll - s.roll0 - s.game_roll, math.tau) if m["on"] else 0.0
     set_key("z", err > math.radians(1.5 if "z" in s.held else 6))
     set_key("c", err < -math.radians(1.5 if "c" in s.held else 6))
     s.game_roll += math.radians(TILT_SPEED) * dt * (("z" in s.held) - ("c" in s.held))

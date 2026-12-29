@@ -178,9 +178,9 @@ let on = false, center = false, rmb = true, shake = false, zoom = 0;
 let px = 0, py = 0, touching = false;    // touchpad movement since the last message
 
 // ---- connection ----
-// only iPhones and iPads ask before giving a page the motion sensors
-const iphone = typeof DeviceMotionEvent !== "undefined"
-  && typeof DeviceMotionEvent.requestPermission === "function";
+// iPads call themselves Macintosh. Don't check for requestPermission: newer Android Chrome has it too
+const iphone = /iPhone|iPad|iPod|Macintosh/.test(navigator.userAgent);
+let problem = "";      // why the gyro does not work, if it does not
 let opened = false;
 const ws = new WebSocket("wss://" + location.host + "/ws" + location.search);
 const send = o => {
@@ -191,7 +191,7 @@ let url = null, loading = false, next = null;
 ws.binaryType = "blob";
 ws.onopen = () => {
   opened = true;
-  status("connected");
+  status(problem || "connected");
   send({ready: 1});
 };
 ws.onclose = () => {
@@ -232,7 +232,7 @@ const axes = v => matchMedia("(orientation: portrait)").matches
   ? [v.y, -v.x, v.z]
   : [v.x, v.y, v.z];
 
-let lastMotion = -1000;
+let lastMotion = -1000, gotMotion = false;
 
 function sendControls(motion) {
   send({
@@ -248,49 +248,78 @@ function sendControls(motion) {
 // g = turning speed in rad/s, a = world "up", both in phone axes
 function onMotion(g, a) {
   lastMotion = performance.now();
+  gotMotion = true;
   sendControls({on, center, g: axes(g), a: axes(a)});
   center = false;
 }
 
 // no sensor readings: keep the joystick, touchpad and zoom working
 setInterval(() => {
-  if (!document.hidden && performance.now() - lastMotion > 100)
+  if (!document.hidden && performance.now() - lastMotion > 250)
     sendControls({on: false, center: false, g: [0, 0, 0], a: [1, 0, 0]});
 }, 16);
 
-// iPhone: degrees instead of radians, and gravity points down instead of up
-function iphoneMotion(e) {
+// the older way to read the sensors: iPhones, and Androids where the newer way fails.
+// degrees instead of radians, and on iPhones gravity points down instead of up
+let up = null;
+function oldMotion(e) {
   const r = e.rotationRate, all = e.accelerationIncludingGravity, own = e.acceleration;
-  if (!r || r.alpha == null || !all || all.x == null || !own || own.x == null) return;
-  const rad = Math.PI / 180;
-  onMotion(
-    {x: r.alpha * rad, y: r.beta * rad, z: r.gamma * rad},
-    {x: own.x - all.x, y: own.y - all.y, z: own.z - all.z});
+  if (!r || r.alpha == null || !all || all.x == null) return;
+  const sign = iphone ? -1 : 1, rad = Math.PI / 180;
+  const now = {x: sign * all.x, y: sign * all.y, z: sign * all.z};
+  if (own && own.x != null) {
+    up = {x: now.x - sign * own.x, y: now.y - sign * own.y, z: now.z - sign * own.z};
+  } else {               // the phone can't separate gravity from movement: smooth it instead
+    up = up || now;
+    for (const n in up) up[n] += (now[n] - up[n]) * .1;
+  }
+  onMotion({x: r.alpha * rad, y: r.beta * rad, z: r.gamma * rad}, up);
 }
 
-// must be called straight from a tap, or the iPhone refuses without asking
+// must be called straight from a tap, or the phone refuses without asking
 async function allowMotion() {
   try {
-    if (await DeviceMotionEvent.requestPermission() === "granted") {
-      addEventListener("devicemotion", iphoneMotion);
+    if (!DeviceMotionEvent.requestPermission
+        || await DeviceMotionEvent.requestPermission() === "granted") {
+      addEventListener("devicemotion", oldMotion);
       return true;
     }
   } catch (e) {}
-  status("motion blocked: close Safari and try again");
+  status(iphone ? "motion blocked: close Safari and try again"
+                : "motion blocked: allow Motion sensors in the site settings");
   return false;
+}
+
+let stopSensors = () => {}, oldWay = false;
+function useOldWay() {
+  if (oldWay || gotMotion) return;
+  oldWay = true;
+  stopSensors();
+  addEventListener("devicemotion", oldMotion);
+  setTimeout(() => {
+    if (gotMotion) return;
+    problem = "no gyro readings: phone has no gyro, or motion sensors are blocked";
+    status(problem);
+  }, 2000);
 }
 
 if (!iphone) {
   try {
     const g = new Gyroscope({frequency: 60}), a = new GravitySensor({frequency: 60});
+    stopSensors = () => {
+      g.onreading = null;
+      g.stop();
+      a.stop();
+    };
     g.onreading = () => {
       if (a.x != null) onMotion(g, a);
     };
-    g.onerror = a.onerror = e => status("sensor error: " + e.error.name);
+    g.onerror = a.onerror = useOldWay;     // for example, no gravity sensor in this phone
     g.start();
     a.start();
+    setTimeout(useOldWay, 2000);           // some phones give neither readings nor an error
   } catch (e) {
-    status("no gyro: use Chrome and the https address");
+    useOldWay();
   }
 }
 
@@ -318,7 +347,10 @@ if (!document.fullscreenEnabled) $("full").hidden = true;    // most iPhones
 
 // ---- buttons ----
 $("gyro").onclick = async () => {
-  if (iphone && !on && !await allowMotion()) return;
+  if (!on && (iphone || oldWay && !gotMotion)) {
+    if (!await allowMotion()) return;
+    if (problem && !gotMotion) status(problem);
+  }
   on = !on;
   center = true;
   $("gyro").textContent = on ? "GYRO ON" : "GYRO OFF";
