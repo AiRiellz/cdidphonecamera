@@ -1,0 +1,6 @@
+# created by start.bat and/or gyro.py
+.venv/
+__pycache__/
+gyro_key.pem
+gyro_cert.pem
+shots/
