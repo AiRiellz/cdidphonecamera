@@ -1,16 +1,18 @@
 """
-Roblox freecam viewfinder on your Android phone (Windows PC, no injection).
+Roblox freecam viewfinder on your Android phone or iPhone (Windows PC, no injection).
 
 PC    : pip install -r requirements.txt
 Run   : python gyro.py
 Phone : same Wi-Fi, open the printed https:// address in Chrome
         (certificate warning: Advanced -> Proceed). Hold upright, or sideways with the top LEFT.
+        iPhone: use Safari and trust the certificate once, see README.md
 Photos: saved in a "shots" folder next to this file.
 """
 import asyncio
 import io
 import ctypes
 import datetime
+import ipaddress
 import json
 import math
 import os
@@ -28,7 +30,7 @@ from aiohttp import WSMsgType, web
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
-from cryptography.x509.oid import NameOID
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 # ---------------- settings ----------------
 PORT = 8443
@@ -44,7 +46,29 @@ VIEW_QUALITY = 55        # JPEG quality
 # ------------------------------------------
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TOKEN = secrets.token_hex(3)   # so others on your Wi-Fi can't control your PC
+CA_CERT, CA_KEY, SITE_CERT, SITE_KEY = (
+    os.path.join(HERE, n)
+    for n in ("gyro_ca.crt", "gyro_ca_key.pem", "gyro_cert.pem", "gyro_key.pem"))
+TOKEN_FILE = os.path.join(HERE, "gyro_token.txt")
+
+
+def load_token():
+    """Secret part of the link, so others on your Wi-Fi can't control your PC.
+    Kept between runs so a Home Screen icon keeps working. Delete the file for a new one."""
+    try:
+        with open(TOKEN_FILE) as f:
+            token = f.read().strip()
+        if token:
+            return token
+    except OSError:
+        pass
+    token = secrets.token_hex(8)
+    with open(TOKEN_FILE, "w") as f:
+        f.write(token)
+    return token
+
+
+TOKEN = load_token()
 
 # ---------------- fake mouse and keyboard ----------------
 user32 = ctypes.windll.user32
@@ -107,6 +131,14 @@ def window_area():
     user32.GetClientRect(hwnd, ctypes.byref(rect))
     user32.ClientToScreen(hwnd, ctypes.byref(origin))
     return origin.x, origin.y, rect.right, rect.bottom
+
+
+def game_area():
+    """Same, but None if Roblox is not in front or too small to capture."""
+    if not roblox_focused():
+        return None
+    area = window_area()
+    return area if min(area[2:]) >= 10 else None
 
 
 # ---------------- camera control ----------------
@@ -240,8 +272,14 @@ async def watchdog():
 
 # ---------------- picture ----------------
 def open_screen():
-    global screen
-    screen = mss.mss()
+    global screen, camera
+    screen = mss.MSS()
+    try:
+        import dxcam           # here, because it must load in the thread that uses it
+        camera = dxcam.create(output_color="BGRA", processor_backend="numpy")
+    except Exception as e:
+        camera = None
+        print("Fast screen capture not available, using the slow one:", e)
 
 
 # all screen grabs share this one thread and one grabber
@@ -250,21 +288,44 @@ capture_thread = ThreadPoolExecutor(max_workers=1, initializer=open_screen)
 
 def grab():
     """Picture of the Roblox window only; None if it is not in front."""
-    if not roblox_focused():
+    area = game_area()
+    if area is None:
         return None
-    left, top, width, height = window_area()
-    if width < 10 or height < 10:
-        return None
+    left, top, width, height = area
     raw = screen.grab({"left": left, "top": top, "width": width, "height": height})
     return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
 
 
+def grab_pixels(left, top, width, height):
+    """Raw BGRX pixels of part of the screen; None if nothing changed since last time."""
+    global camera
+    if (camera and left >= 0 and top >= 0
+            and left + width <= camera.width and top + height <= camera.height):
+        try:
+            return camera.grab(region=(left, top, left + width, top + height))
+        except Exception as e:
+            camera = None
+            print("Fast screen capture stopped, using the slow one until restart:", e)
+    # the window is on another monitor or partly off screen
+    return screen.grab({"left": left, "top": top, "width": width, "height": height}).bgra
+
+
 def grab_jpeg():
-    img = grab()
-    if img is None:
+    """Small picture for the phone; None if there is nothing new to show."""
+    area = game_area()
+    if area is None:
         return None
-    if img.width > VIEW_WIDTH:
-        img = img.resize((VIEW_WIDTH, img.height * VIEW_WIDTH // img.width))
+    left, top, width, height = area
+    pixels = grab_pixels(left, top, width, height)
+    if pixels is None:
+        return None
+    img = Image.frombuffer("RGBX", (width, height), pixels, "raw", "RGBX", 0, 1)
+    if width > VIEW_WIDTH:
+        # pick pixels at double size, then average 2x2 blocks: much faster than a smooth resize
+        view_height = max(1, height * VIEW_WIDTH // width)
+        img = img.resize((VIEW_WIDTH * 2, view_height * 2), Image.Resampling.NEAREST).reduce(2)
+    b, g, r, _ = img.split()               # swap colours last, while the picture is small
+    img = Image.merge("RGB", (r, g, b))
     out = io.BytesIO()
     img.save(out, "JPEG", quality=VIEW_QUALITY)
     return out.getvalue()
@@ -277,7 +338,7 @@ def save_photo(img):
 
 
 async def stream(ws, ready):
-    """Send the next frame only after the phone shows the last one."""
+    """Send the next frame only after the phone has got the last one and can keep up."""
     loop = asyncio.get_running_loop()
     while not ws.closed:
         await ready.wait()
@@ -285,7 +346,8 @@ async def stream(ws, ready):
         if frame:
             ready.clear()
             await ws.send_bytes(frame)
-        await asyncio.sleep(0.01 if frame else 0.3)
+        else:                  # nothing new yet, or Roblox is not in front
+            await asyncio.sleep(0.005 if roblox_focused() else 0.3)
 
 
 async def take_photo(ws):
@@ -302,22 +364,101 @@ def local_ip():
         return sock.getsockname()[0]
 
 
-def make_cert(cert_path, key_path):
-    """Phone browsers only give gyro access to https pages."""
-    k = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "gyro-freecam")])
+def cert_builder(name, issuer, public_key, days):
     now = datetime.datetime.now(datetime.timezone.utc)
-    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
-            .public_key(k.public_key()).serial_number(x509.random_serial_number())
+    return (x509.CertificateBuilder()
+            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)]))
+            .issuer_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, issuer)]))
+            .public_key(public_key).serial_number(x509.random_serial_number())
             .not_valid_before(now - datetime.timedelta(days=1))
-            .not_valid_after(now + datetime.timedelta(days=365))
-            .sign(k, hashes.SHA256()))
+            .not_valid_after(now + datetime.timedelta(days=days)))
+
+
+def key_usage(ca):
+    return x509.KeyUsage(
+        digital_signature=not ca, key_encipherment=not ca, key_cert_sign=ca, crl_sign=ca,
+        content_commitment=False, data_encipherment=False, key_agreement=False,
+        encipher_only=False, decipher_only=False)
+
+
+def save_pair(cert, cert_path, k, key_path):
     with open(cert_path, "wb") as f:
         f.write(cert.public_bytes(serialization.Encoding.PEM))
     with open(key_path, "wb") as f:
         f.write(k.private_bytes(serialization.Encoding.PEM,
                                 serialization.PrivateFormat.PKCS8,
                                 serialization.NoEncryption()))
+
+
+def load_pair(cert_path, key_path):
+    """Saved certificate and key, or None if missing, broken or about to expire."""
+    try:
+        with open(cert_path, "rb") as f:
+            cert = x509.load_pem_x509_certificate(f.read())
+        with open(key_path, "rb") as f:
+            k = serialization.load_pem_private_key(f.read(), None)
+    except (OSError, ValueError):
+        return None
+    soon = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=7)
+    if cert.not_valid_after_utc < soon or cert.public_key() != k.public_key():
+        return None
+    return cert, k
+
+
+def make_ca():
+    """The certificate an iPhone installs once. It signs the website's certificate."""
+    k = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    # only good for plain IP addresses, so a stolen key can't fake real websites
+    limits = x509.NameConstraints(
+        permitted_subtrees=[x509.IPAddress(ipaddress.ip_network("0.0.0.0/0")),
+                            x509.DNSName("gyro-freecam.invalid")],
+        excluded_subtrees=None)
+    cert = (cert_builder("gyro-freecam CA", "gyro-freecam CA", k.public_key(), 3650)
+            .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+            .add_extension(key_usage(ca=True), critical=True)
+            .add_extension(x509.SubjectKeyIdentifier.from_public_key(k.public_key()),
+                           critical=False)
+            .add_extension(limits, critical=False)
+            .sign(k, hashes.SHA256()))
+    save_pair(cert, CA_CERT, k, CA_KEY)
+    return cert, k
+
+
+def made_for(cert, ca, ip):
+    """Is this website certificate signed by our CA and for this address?"""
+    try:
+        cert.verify_directly_issued_by(ca)
+        names = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    except Exception:           # wrong signer, or one from before iPhone support
+        return False
+    return ipaddress.ip_address(ip) in names.get_values_for_type(x509.IPAddress)
+
+
+def prepare_certs(ip):
+    """Phone browsers only give gyro access to https pages.
+    A new PC address gets a new website certificate, but the CA stays the same,
+    so an iPhone that trusts it does not need to install it again."""
+    ca, ca_key = load_pair(CA_CERT, CA_KEY) or make_ca()
+    site = load_pair(SITE_CERT, SITE_KEY)
+    if site and made_for(site[0], ca, ip):
+        return
+    k = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    cert = (cert_builder("gyro-freecam", "gyro-freecam CA", k.public_key(), 365)
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(key_usage(ca=False), critical=True)
+            .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]),
+                           critical=False)
+            .add_extension(x509.SubjectAlternativeName(
+                [x509.IPAddress(ipaddress.ip_address(ip))]), critical=False)
+            .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(
+                ca_key.public_key()), critical=False)
+            .sign(ca_key, hashes.SHA256()))
+    save_pair(cert, SITE_CERT, k, SITE_KEY)
+
+
+async def ca_file(request):
+    """Public half of the CA. This type makes Safari offer to install it."""
+    return web.FileResponse(CA_CERT, headers={"Content-Type": "application/x-x509-ca-cert"})
 
 
 async def page(request):
@@ -327,7 +468,7 @@ async def page(request):
 async def socket_handler(request):
     if request.query.get("k") != TOKEN:
         return web.Response(status=403)
-    ws = web.WebSocketResponse()
+    ws = web.WebSocketResponse(compress=False)   # JPEGs are already compressed
     await ws.prepare(request)
     print("Phone connected")
     s.zoom = None
@@ -353,18 +494,19 @@ async def socket_handler(request):
 
 async def main():
     user32.SetProcessDPIAware()
-    cert, pkey = (os.path.join(HERE, n) for n in ("gyro_cert.pem", "gyro_key.pem"))
-    if not (os.path.exists(cert) and os.path.exists(pkey)):
-        make_cert(cert, pkey)
+    ip = local_ip()
+    prepare_certs(ip)
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    tls.load_cert_chain(cert, pkey)
+    tls.load_cert_chain(SITE_CERT, SITE_KEY)
 
     app = web.Application()
-    app.add_routes([web.get("/", page), web.get("/ws", socket_handler)])
+    app.add_routes([web.get("/", page), web.get("/ws", socket_handler),
+                    web.get("/cert", ca_file)])
     runner = web.AppRunner(app)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", PORT, ssl_context=tls).start()
-    print(f"Open on your phone:  https://{local_ip()}:{PORT}/?k={TOKEN}")
+    print(f"iPhone, first time only (see README):  https://{ip}:{PORT}/cert")
+    print(f"Open on your phone:  https://{ip}:{PORT}/?k={TOKEN}")
     try:
         await watchdog()
     finally:

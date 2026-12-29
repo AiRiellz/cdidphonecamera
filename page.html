@@ -3,6 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<!-- opened from an iPhone Home Screen icon: no Safari bars -->
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="Freecam">
 <title>Freecam Viewfinder</title>
 <style>
   :root {
@@ -18,6 +22,7 @@
     touch-action: none;
     user-select: none;
     -webkit-user-select: none;
+    -webkit-touch-callout: none;
   }
 
   /* shared look of buttons and labels */
@@ -61,7 +66,7 @@
   #shake  { left: 110px; top: 64px; width: 90px; height: 40px; }
   #st     { left: 230px; top: 12px; padding: 14px; }
   #sbox   { right: 12px; top: 12px; padding: 10px 14px; }
-  #look   { right: 12px; top: 110px; width: 150px; }
+  #look   { right: 88px; top: 72px; width: 92px; padding: 0; }    /* between touchpad and zoom */
 
   /* left side: speed buttons and joystick */
   #faster { left: 12px; bottom: calc(var(--j) + 28px); width: 88px; }
@@ -130,7 +135,7 @@
     #shake { left: 12px; top: 182px; }
     #st    { left: 12px; top: 72px; }
     #sbox  { top: 130px; }
-    #look  { top: 200px; }
+    #look  { right: 12px; top: 200px; width: 150px; }
     #pad   { left: 12px; right: 88px; top: 260px; bottom: 260px; }
   }
 </style>
@@ -173,55 +178,120 @@ let on = false, center = false, rmb = true, shake = false, zoom = 0;
 let px = 0, py = 0, touching = false;    // touchpad movement since the last message
 
 // ---- connection ----
+// only iPhones and iPads ask before giving a page the motion sensors
+const iphone = typeof DeviceMotionEvent !== "undefined"
+  && typeof DeviceMotionEvent.requestPermission === "function";
+let opened = false;
 const ws = new WebSocket("wss://" + location.host + "/ws" + location.search);
 const send = o => {
   if (ws.readyState === 1) ws.send(JSON.stringify(o));
 };
-let url = null;
+let url = null, loading = false, next = null;
 
 ws.binaryType = "blob";
 ws.onopen = () => {
+  opened = true;
   status("connected");
   send({ready: 1});
 };
-ws.onclose = () => status("disconnected, reload");
+ws.onclose = () => {
+  status(iphone && !opened
+    ? "can't connect: is the PC running? certificate trusted? tap to retry"
+    : "disconnected, tap to reconnect");
+  $("st").onclick = () => location.reload();   // the Home Screen version has no reload button
+};
 ws.onmessage = e => {
   if (typeof e.data === "string") {
     status(e.data);
     return;
   }
-  if (url) URL.revokeObjectURL(url);
-  url = URL.createObjectURL(e.data);
-  $("view").src = url;
+  if (loading) next = e.data;
+  else show(e.data);
 };
-$("view").onload = () => send({ready: 1});
+
+// ask for the next picture while this one is still loading; at most one waits in line
+function show(picture) {
+  if (url) URL.revokeObjectURL(url);
+  url = URL.createObjectURL(picture);
+  loading = true;
+  $("view").src = url;
+  send({ready: 1});
+}
+$("view").onload = $("view").onerror = () => {
+  loading = false;
+  if (next) {
+    const picture = next;
+    next = null;
+    show(picture);
+  }
+};
 
 // ---- motion sensors ----
 // held upright: turn the readings into the same axes as held sideways
-const axes = v => screen.orientation.type.startsWith("portrait")
+const axes = v => matchMedia("(orientation: portrait)").matches
   ? [v.y, -v.x, v.z]
   : [v.x, v.y, v.z];
 
-try {
-  const g = new Gyroscope({frequency: 60}), a = new GravitySensor({frequency: 60});
-  g.onreading = () => {
-    if (a.x == null) return;
-    send({
-      ...keys, on, center, rmb, shake, zoom, px, py,
-      pt: touching,
-      sens: +$("sens").value,
-      g: axes(g),
-      a: axes(a),
-      t: performance.now() / 1000
-    });
-    center = false;
-    px = py = 0;
-  };
-  g.onerror = a.onerror = e => status("sensor error: " + e.error.name);
-  g.start();
-  a.start();
-} catch (e) {
-  status("use Chrome and the https address");
+let lastMotion = -1000;
+
+function sendControls(motion) {
+  send({
+    ...keys, rmb, shake, zoom, px, py,
+    pt: touching,
+    sens: +$("sens").value,
+    t: performance.now() / 1000,
+    ...motion
+  });
+  px = py = 0;
+}
+
+// g = turning speed in rad/s, a = world "up", both in phone axes
+function onMotion(g, a) {
+  lastMotion = performance.now();
+  sendControls({on, center, g: axes(g), a: axes(a)});
+  center = false;
+}
+
+// no sensor readings: keep the joystick, touchpad and zoom working
+setInterval(() => {
+  if (!document.hidden && performance.now() - lastMotion > 100)
+    sendControls({on: false, center: false, g: [0, 0, 0], a: [1, 0, 0]});
+}, 16);
+
+// iPhone: degrees instead of radians, and gravity points down instead of up
+function iphoneMotion(e) {
+  const r = e.rotationRate, all = e.accelerationIncludingGravity, own = e.acceleration;
+  if (!r || r.alpha == null || !all || all.x == null || !own || own.x == null) return;
+  const rad = Math.PI / 180;
+  onMotion(
+    {x: r.alpha * rad, y: r.beta * rad, z: r.gamma * rad},
+    {x: own.x - all.x, y: own.y - all.y, z: own.z - all.z});
+}
+
+// must be called straight from a tap, or the iPhone refuses without asking
+async function allowMotion() {
+  try {
+    if (await DeviceMotionEvent.requestPermission() === "granted") {
+      addEventListener("devicemotion", iphoneMotion);
+      return true;
+    }
+  } catch (e) {}
+  status("motion blocked: close Safari and try again");
+  return false;
+}
+
+if (!iphone) {
+  try {
+    const g = new Gyroscope({frequency: 60}), a = new GravitySensor({frequency: 60});
+    g.onreading = () => {
+      if (a.x != null) onMotion(g, a);
+    };
+    g.onerror = a.onerror = e => status("sensor error: " + e.error.name);
+    g.start();
+    a.start();
+  } catch (e) {
+    status("no gyro: use Chrome and the https address");
+  }
 }
 
 // ---- screen ----
@@ -244,8 +314,11 @@ document.onvisibilitychange = stayAwake;
 document.onfullscreenchange = () => $("full").classList.toggle("on", !!document.fullscreenElement);
 document.oncontextmenu = e => e.preventDefault();
 
+if (!document.fullscreenEnabled) $("full").hidden = true;    // most iPhones
+
 // ---- buttons ----
-$("gyro").onclick = () => {
+$("gyro").onclick = async () => {
+  if (iphone && !on && !await allowMotion()) return;
   on = !on;
   center = true;
   $("gyro").textContent = on ? "GYRO ON" : "GYRO OFF";
@@ -292,7 +365,7 @@ function finger(el, down, move, up = () => {}) {
   el.onpointermove = e => {
     if (e.pointerId === id) move(e);
   };
-  el.onpointerup = el.onpointercancel = el.onlostpointercapture = e => {
+  el.onlostpointercapture = e => {     // also fires when the finger lifts
     if (e.pointerId === id) {
       id = null;
       up();
