@@ -5,6 +5,7 @@ PC    : pip install aiohttp cryptography mss pillow
 Run   : python gyro.py
 Phone : same Wi-Fi, open the printed https:// address in Chrome
         (certificate warning: Advanced -> Proceed). Hold upright, or sideways with the top LEFT.
+Photos: saved in a "shots" folder next to this file.
 """
 import asyncio
 import io
@@ -31,40 +32,42 @@ from cryptography.x509.oid import NameOID
 
 # ---------------- settings ----------------
 PORT = 8443
-SENS = 700               # mouse pixels per radian (also adjustable on phone)
+WINDOW_TITLE = "Roblox"  # exact title of the game window, nothing else is controlled
 DEADZONE = 0.015         # rad/s, raise if the camera drifts
 PAD_SENS = 3             # touchpad: mouse pixels per pixel of finger drag
 TILT_SPEED = 45          # degrees per second your freecam rolls while Z/C held
 SHAKE_STRENGTH = 3.0     # walking shake: 2.0 = double, 0.5 = half
-SHAKE_STEPS = 2        # footsteps per second
+SHAKE_STEPS = 2          # footsteps per second
 ZOOM_EVERY = 0.03        # seconds between scroll notches
 VIEW_WIDTH = 960         # phone picture width, lower = less lag
 VIEW_QUALITY = 55        # JPEG quality
 # ------------------------------------------
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+TOKEN = secrets.token_hex(3)   # so others on your Wi-Fi can't control your PC
+
+# ---------------- phone page ----------------
 PAGE = r"""<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
 <title>Freecam Viewfinder</title><style>
+:root{--j:min(200px,48vmin)}
 html,body{margin:0;height:100%;background:#000;color:#fff;font:600 15px sans-serif;
  overflow:hidden;touch-action:none;user-select:none;-webkit-user-select:none}
-#view{position:fixed;inset:0;width:100%;height:100%;object-fit:contain;background:#000}
-#pad{position:fixed;left:220px;right:184px;top:72px;bottom:24px;border:2px dashed #fff6;border-radius:20px;background:#fff1}
 button,#st,#sbox{position:fixed;border:0;border-radius:40px;background:#0008;color:#fff;font:inherit}
 button{width:64px;height:48px}
+#view{position:fixed;inset:0;width:100%;height:100%;object-fit:contain;background:#000}
+#pad{position:fixed;left:220px;right:184px;top:72px;bottom:24px;border:2px dashed #fff6;border-radius:20px;background:#fff1}
 #gyro{left:12px;top:12px;width:110px}#center{left:130px;top:12px;width:90px}
-#look{right:12px;top:110px;width:150px}
+#full{left:12px;top:64px;width:90px;height:40px}#shake{left:110px;top:64px;width:90px;height:40px}
 #st{left:230px;top:12px;padding:14px}#sbox{right:12px;top:12px;padding:10px 14px}
-:root{--j:min(200px,48vmin)}
+#look{right:12px;top:110px;width:150px}
+#faster{left:12px;bottom:calc(var(--j) + 28px);width:88px}#slower{left:108px;bottom:calc(var(--j) + 28px);width:88px}
 #stick{position:fixed;left:12px;bottom:16px;width:var(--j);height:var(--j);border-radius:50%;background:#0008;border:2px solid #fff6;box-sizing:border-box}
 #knob{position:absolute;left:calc(50% - 32px);top:calc(50% - 32px);width:64px;height:64px;border-radius:50%;background:#fffc;pointer-events:none}
-#up{right:104px;bottom:92px}#down{right:104px;bottom:28px}
+#shift{right:104px;bottom:148px}#up{right:104px;bottom:92px}#down{right:104px;bottom:28px}
 #zoom{position:fixed;right:28px;bottom:132px;width:48px;height:min(180px,calc(100vh - 200px));border-radius:24px;background:#0008;border:2px solid #fff6}
 #zknob{position:absolute;left:4px;top:calc(50% - 20px);width:40px;height:40px;border-radius:50%;background:#fffc;pointer-events:none}
 #shot{right:16px;bottom:44px;width:72px;height:72px;background:#fff;border:5px solid #999}
-#faster{left:12px;bottom:calc(var(--j) + 28px);width:88px}#slower{left:108px;bottom:calc(var(--j) + 28px);width:88px}
-#shift{right:104px;bottom:148px}
-#full{left:12px;top:64px;width:90px;height:40px}
-#shake{left:110px;top:64px;width:90px;height:40px}
 .on{background:#d9a400}
 @media (orientation:portrait){
  #view{object-fit:cover}
@@ -86,104 +89,127 @@ button{width:64px;height:48px}
 <div id="zoom"><div id="zknob"></div></div><button id="shot"></button>
 <script>
 const $=id=>document.getElementById(id);
-const k={shift:false,fw:false,bk:false,lf:false,rt:false,faster:false,slower:false,up:false,down:false};
-let rmb=true, on=false, center=false, url=null;
+const status=text=>$("st").textContent=text;
+
+// everything the PC needs to know, sent with each sensor reading
+const keys={fw:false,bk:false,lf:false,rt:false,up:false,down:false,shift:false,faster:false,slower:false};
+let on=false, center=false, rmb=true, shake=false, zoom=0;
+let px=0, py=0, touching=false;      // touchpad movement since the last message
+
+// ---- connection ----
 const ws=new WebSocket("wss://"+location.host+"/ws"+location.search);
+const send=o=>{ if(ws.readyState===1) ws.send(JSON.stringify(o)); };
+let url=null;
 ws.binaryType="blob";
-function send(o){ if(ws.readyState===1) ws.send(JSON.stringify(o)); }
-ws.onopen=()=>{ $("st").textContent="connected"; send({ready:1}); };
-ws.onclose=()=>$("st").textContent="disconnected, reload";
+ws.onopen=()=>{ status("connected"); send({ready:1}); };
+ws.onclose=()=>status("disconnected, reload");
 ws.onmessage=e=>{
-  if(typeof e.data==="string"){ $("st").textContent=e.data; return; }
+  if(typeof e.data==="string"){ status(e.data); return; }
   if(url) URL.revokeObjectURL(url);
   url=URL.createObjectURL(e.data); $("view").src=url;
 };
 $("view").onload=()=>send({ready:1});
+
+// ---- motion sensors ----
+// held upright: turn the readings into the same axes as held sideways
+const axes=v=>screen.orientation.type.startsWith("portrait")?[v.y,-v.x,v.z]:[v.x,v.y,v.z];
 try{
   const g=new Gyroscope({frequency:60}), a=new GravitySensor({frequency:60});
   g.onreading=()=>{
-    // held upright: turn the readings into the same axes as held sideways
-    const fix=v=>screen.orientation.type.startsWith("portrait")?dev(v):v;
     if(a.x==null) return;
-    send({shake,zoom,px,py,pt:pid!==null,rmb,on,center,...k,sens:+$("sens").value,
-          g:fix([g.x,g.y,g.z]),a:fix([a.x,a.y,a.z]),t:performance.now()/1000});
+    send({...keys,on,center,rmb,shake,zoom,px,py,pt:touching,sens:+$("sens").value,
+          g:axes(g),a:axes(a),t:performance.now()/1000});
     center=false; px=py=0;
   };
-  g.onerror=a.onerror=e=>$("st").textContent="sensor error: "+e.error.name;
+  g.onerror=a.onerror=e=>status("sensor error: "+e.error.name);
   g.start(); a.start();
-}catch(e){ $("st").textContent="use Chrome and the https address"; }
-$("gyro").onclick=async()=>{
-  on=!on; center=true;
-  $("gyro").textContent=on?"GYRO ON":"GYRO OFF"; $("gyro").classList.toggle("on",on);
-  if(on){ try{
-    await document.documentElement.requestFullscreen();
-    await screen.orientation.lock(screen.orientation.type);
-    await navigator.wakeLock.request("screen");
-  }catch(e){} }
-};
-$("look").onclick=()=>{ rmb=!rmb; $("look").textContent="RIGHT CLICK: "+(rmb?"ON":"OFF"); };
-$("full").onclick=async()=>{
+}catch(e){ status("use Chrome and the https address"); }
+
+// ---- screen ----
+async function goFull(){
   try{
-    if(document.fullscreenElement){ await document.exitFullscreen(); return; }
     await document.documentElement.requestFullscreen();
     await screen.orientation.lock(screen.orientation.type);
   }catch(e){}
-};
-document.onfullscreenchange=()=>$("full").classList.toggle("on",!!document.fullscreenElement);
-let shake=false;
-$("shake").onpointerdown=()=>{ shake=!shake; $("shake").classList.toggle("on",shake); };
-$("center").onclick=()=>center=true;
-const dev=v=>[v[1],-v[0],v[2]];   // upright axes -> sideways axes
-// touchpad: drag to turn the camera
-let px=0, py=0, pid=null, lx=0, ly=0;
-const pad=$("pad");
-pad.onpointerdown=e=>{ if(pid!==null) return; pid=e.pointerId; pad.setPointerCapture(pid); lx=e.clientX; ly=e.clientY; };
-pad.onpointermove=e=>{ if(e.pointerId!==pid) return; px+=e.clientX-lx; py+=e.clientY-ly; lx=e.clientX; ly=e.clientY; };
-pad.onpointerup=pad.onpointercancel=pad.onlostpointercapture=e=>{ if(e.pointerId===pid) pid=null; };
-$("shot").onclick=()=>send({shot:1});
-// SHIFT is a toggle: tap for on, tap again for off
-$("shift").onpointerdown=()=>{ k.shift=!k.shift; $("shift").classList.toggle("on",k.shift); };
-for(const n in k){
-  if(n==="shift"||!$(n)) continue;
-  const b=$(n), off=()=>{k[n]=false;b.classList.remove("on");};
-  b.onpointerdown=e=>{b.setPointerCapture(e.pointerId);k[n]=true;b.classList.add("on");};
-  b.onpointerup=b.onpointercancel=b.onlostpointercapture=off;
 }
+// the phone drops the wake lock when you leave the page, so ask again on return
+async function stayAwake(){
+  try{ if(!document.hidden) await navigator.wakeLock.request("screen"); }catch(e){}
+}
+stayAwake();
+document.onvisibilitychange=stayAwake;
+document.onfullscreenchange=()=>$("full").classList.toggle("on",!!document.fullscreenElement);
+document.oncontextmenu=e=>e.preventDefault();
+
+// ---- buttons ----
+$("gyro").onclick=()=>{
+  on=!on; center=true;
+  $("gyro").textContent=on?"GYRO ON":"GYRO OFF"; $("gyro").classList.toggle("on",on);
+  if(on) goFull();
+};
+$("full").onclick=()=>document.fullscreenElement?document.exitFullscreen():goFull();
+$("center").onclick=()=>center=true;
+$("shot").onclick=()=>send({shot:1});
+$("look").onclick=()=>{ rmb=!rmb; $("look").textContent="RIGHT CLICK: "+(rmb?"ON":"OFF"); };
+// tap for on, tap again for off
+$("shake").onpointerdown=()=>{ shake=!shake; $("shake").classList.toggle("on",shake); };
+$("shift").onpointerdown=()=>{ keys.shift=!keys.shift; $("shift").classList.toggle("on",keys.shift); };
+// on only while held
+for(const n of ["up","down","faster","slower"]){
+  const set=v=>{ keys[n]=v; $(n).classList.toggle("on",v); };
+  finger($(n),()=>set(true),()=>{},()=>set(false));
+}
+
+// ---- drag controls ----
+// follow one finger on an element, even when it slides off the edge
+function finger(el,down,move,up=()=>{}){
+  let id=null;
+  el.onpointerdown=e=>{ if(id!==null) return; id=e.pointerId; el.setPointerCapture(id); down(e); };
+  el.onpointermove=e=>{ if(e.pointerId===id) move(e); };
+  el.onpointerup=el.onpointercancel=el.onlostpointercapture=e=>{ if(e.pointerId===id){ id=null; up(); } };
+}
+
+// touchpad: drag to turn the camera
+let lx=0, ly=0;
+finger($("pad"),
+  e=>{ touching=true; lx=e.clientX; ly=e.clientY; },
+  e=>{ px+=e.clientX-lx; py+=e.clientY-ly; lx=e.clientX; ly=e.clientY; },
+  ()=>touching=false);
+
 // joystick: push past about a third to press W A S D
-const st=$("stick"); let jid=null;
+const stick=$("stick");
 function tilt(x,y){
-  k.lf=x<-.35; k.rt=x>.35; k.fw=y<-.35; k.bk=y>.35;
-  const reach=st.clientWidth/2-32;
+  keys.lf=x<-.35; keys.rt=x>.35; keys.fw=y<-.35; keys.bk=y>.35;
+  const reach=stick.clientWidth/2-32;
   $("knob").style.transform=`translate(${x*reach}px,${y*reach}px)`;
 }
 function drag(e){
-  const r=st.getBoundingClientRect(), h=r.width/2;
-  let x=(e.clientX-r.left-h)/h, y=(e.clientY-r.top-h)/h;
-  const len=Math.hypot(x,y); if(len>1){ x/=len; y/=len; }
-  tilt(x,y);
+  const r=stick.getBoundingClientRect(), h=r.width/2;
+  const x=(e.clientX-r.left-h)/h, y=(e.clientY-r.top-h)/h, len=Math.max(1,Math.hypot(x,y));
+  tilt(x/len,y/len);
 }
-st.onpointerdown=e=>{ if(jid!==null) return; jid=e.pointerId; st.setPointerCapture(jid); drag(e); };
-st.onpointermove=e=>{ if(e.pointerId===jid) drag(e); };
-st.onpointerup=st.onpointercancel=st.onlostpointercapture=e=>{ if(e.pointerId===jid){ jid=null; tilt(0,0); } };
+finger(stick,drag,drag,()=>tilt(0,0));
+
 // zoom slider: up = zoom in, down = zoom out, stays where you leave it
-let zoom=0, zid=null;
-const zs=$("zoom");
 function slide(e){
-  const r=zs.getBoundingClientRect();
+  const r=$("zoom").getBoundingClientRect();
   const f=Math.max(0,Math.min(1,(e.clientY-r.top-22)/(r.height-44)));
   zoom=Math.round((0.5-f)*40);       // -20 ... +20 scroll notches
   $("zknob").style.top=`calc(${f*100}% - ${f*44}px)`;
 }
-zs.onpointerdown=e=>{ if(zid!==null) return; zid=e.pointerId; zs.setPointerCapture(zid); slide(e); };
-zs.onpointermove=e=>{ if(e.pointerId===zid) slide(e); };
-zs.onpointerup=zs.onpointercancel=zs.onlostpointercapture=e=>{ if(e.pointerId===zid) zid=null; };
-document.oncontextmenu=e=>e.preventDefault();
+finger($("zoom"),slide,slide);
 </script></body></html>"""
 
+# ---------------- fake mouse and keyboard ----------------
 user32 = ctypes.windll.user32
 ULONG_PTR = ctypes.c_size_t
-SCANCODES = {"q": 0x10, "w": 0x11, "e": 0x12, "a": 0x1E, "s": 0x1F,
-             "d": 0x20, "z": 0x2C, "c": 0x2E, "arrow_up": 0x48, "arrow_down": 0x50, "shift": 0x2A}
+
+MOVE, RIGHT_DOWN, RIGHT_UP, WHEEL = 0x0001, 0x0008, 0x0010, 0x0800
+SCANCODES = {"q": 0x10, "w": 0x11, "e": 0x12, "a": 0x1E, "s": 0x1F, "d": 0x20, "z": 0x2C,
+             "c": 0x2E, "arrow_up": 0x48, "arrow_down": 0x50, "shift": 0x2A}
+# control on the phone -> key on the PC
+PHONE_KEYS = {"fw": "w", "bk": "s", "lf": "a", "rt": "d", "up": "e", "down": "q",
+              "shift": "shift", "faster": "arrow_up", "slower": "arrow_down"}
 
 
 class MOUSEINPUT(ctypes.Structure):
@@ -221,23 +247,32 @@ def key(name, down):
     send(INPUT(1, _UNION(ki=KEYBDINPUT(0, SCANCODES[name], flags, 0, 0))))
 
 
+# ---------------- game window ----------------
 def roblox_focused():
     buf = ctypes.create_unicode_buffer(256)
     user32.GetWindowTextW(user32.GetForegroundWindow(), buf, 256)
-    return "roblox" in buf.value.lower()
+    return buf.value.strip().lower() == WINDOW_TITLE.lower()
 
 
+def window_area():
+    """Left, top, width, height of the window in front, without its title bar."""
+    hwnd = user32.GetForegroundWindow()
+    rect, origin = wintypes.RECT(), wintypes.POINT(0, 0)
+    user32.GetClientRect(hwnd, ctypes.byref(rect))
+    user32.ClientToScreen(hwnd, ctypes.byref(origin))
+    return origin.x, origin.y, rect.right, rect.bottom
+
+
+# ---------------- camera control ----------------
 class State:
-    held = set()
-    right = False
-    mode = "look"
+    held = set()           # keys currently pressed
+    right = False          # right mouse button currently pressed
     roll0 = 0.0            # phone tilt that counts as level
     game_roll = 0.0        # estimated tilt of the game camera
-    rx = ry = 0.0
+    rx = ry = 0.0          # mouse movement not sent yet
     last_t = None
     last_msg = 0.0
     last_zoom = 0.0
-    last_log = 0.0
     zoom = None            # slider position the game has caught up to
     shake_x = shake_y = 0.0
     step = walking = noise_x = noise_y = 0.0
@@ -255,28 +290,15 @@ def set_key(name, want):
         s.held.discard(name)
 
 
-def release_keys(keep=()):
-    for name in list(s.held):
-        if name not in keep:
-            set_key(name, False)
-
-
 def release_all():
-    release_keys()
+    for name in list(s.held):
+        set_key(name, False)
     if s.right:
-        mouse(0x0010)
+        mouse(RIGHT_UP)
         s.right = False
     s.rx = s.ry = 0.0
     s.last_t = None
     s.shake_x = s.shake_y = s.walking = 0.0
-
-
-def center_cursor():
-    hwnd = user32.GetForegroundWindow()
-    rect, origin = wintypes.RECT(), wintypes.POINT(0, 0)
-    user32.GetClientRect(hwnd, ctypes.byref(rect))
-    user32.ClientToScreen(hwnd, ctypes.byref(origin))
-    user32.SetCursorPos(origin.x + rect.right // 2, origin.y + rect.bottom // 2)
 
 
 def shake(m, dt):
@@ -299,6 +321,7 @@ def shake(m, dt):
 
 
 def handle(m):
+    """Turn one message from the phone into mouse and key presses."""
     s.last_msg = time.monotonic()
     ax, ay, az = m["a"]
     n = math.sqrt(ax * ax + ay * ay + az * az) or 1.0
@@ -313,21 +336,14 @@ def handle(m):
     dt = 0.0 if s.last_t is None else min(max(m["t"] - s.last_t, 0), 0.05)
     s.last_t = m["t"]
 
-    set_key("w", m["fw"])
-    set_key("s", m["bk"])
-    set_key("a", m["lf"])
-    set_key("d", m["rt"])
-    set_key("e", m["up"])
-    set_key("q", m["down"])
-    set_key("shift", m["shift"])
-    set_key("arrow_up", m["faster"])
-    set_key("arrow_down", m["slower"])
+    for control, name in PHONE_KEYS.items():
+        set_key(name, m[control])
 
     if s.zoom is None:
         s.zoom = m["zoom"]
     if m["zoom"] != s.zoom and time.monotonic() - s.last_zoom > ZOOM_EVERY:
         step = 1 if m["zoom"] > s.zoom else -1
-        mouse(0x0800, data=120 * step)
+        mouse(WHEEL, data=120 * step)
         s.zoom += step
         s.last_zoom = time.monotonic()
 
@@ -335,21 +351,20 @@ def handle(m):
     want_right = bool(m["rmb"] and (m["on"] or m["pt"] or m["px"] or m["py"]
                                     or m["shake"] or wob_x or wob_y))
     if want_right != s.right:
-        if want_right:
-            center_cursor()      # the click must land inside the game
-        mouse(0x0008 if want_right else 0x0010)
+        if want_right:           # the click must land inside the game
+            left, top, width, height = window_area()
+            user32.SetCursorPos(left + width // 2, top + height // 2)
+        mouse(RIGHT_DOWN if want_right else RIGHT_UP)
         s.right = want_right
-    # touchpad first, so it works with the gyro off too
-    scale = PAD_SENS * m["sens"] / 700
-    s.rx += m["px"] * scale
-    s.ry += m["py"] * scale
-    s.rx += wob_x
-    s.ry += wob_y
 
+    # touchpad and shake work with the gyro off too
+    scale = PAD_SENS * m["sens"] / 700           # 700 = speed slider's starting value
+    s.rx += m["px"] * scale + wob_x
+    s.ry += m["py"] * scale + wob_y
     if m["on"]:
         # aim: measured against gravity, so it stays correct when the phone tilts
         gx, gy, gz = m["g"]
-        yaw = gx * ux + gy * uy + gz * uz            # + = turning left
+        yaw = gx * ux + gy * uy + gz * uz        # + = turning left
         rn = math.hypot(ux, uy)
         pitch = (gx * uy - gy * ux) / rn if rn > 0.2 else 0.0   # + = aiming up
         if abs(yaw) > DEADZONE:
@@ -360,42 +375,48 @@ def handle(m):
     s.rx -= dx
     s.ry -= dy
     if dx or dy:
-        mouse(0x0001, dx, dy)
-        if time.monotonic() - s.last_log > 1:
-            s.last_log = time.monotonic()
-            print("look: mouse moved", dx, dy)
-
-    if not m["on"]:
-        set_key("z", False)
-        set_key("c", False)
-        return
+        mouse(MOVE, dx, dy)
 
     # tilt: hold Z / C until the game camera matches the phone
-    err = roll - s.roll0 - s.game_roll
+    err = roll - s.roll0 - s.game_roll if m["on"] else 0.0
     set_key("z", err > math.radians(1.5 if "z" in s.held else 6))
     set_key("c", err < -math.radians(1.5 if "c" in s.held else 6))
-    step = math.radians(TILT_SPEED) * dt
-    s.game_roll += step * (("z" in s.held) - ("c" in s.held))
+    s.game_roll += math.radians(TILT_SPEED) * dt * (("z" in s.held) - ("c" in s.held))
 
 
-def grab(sct, full=False):
+async def watchdog():
+    # phone locked or Wi-Fi dropped: never leave a key stuck
+    while True:
+        await asyncio.sleep(0.1)
+        if (s.held or s.right) and time.monotonic() - s.last_msg > 0.3:
+            release_all()
+
+
+# ---------------- picture ----------------
+def open_screen():
+    global screen
+    screen = mss.mss()
+
+
+# all screen grabs share this one thread and one grabber
+capture_thread = ThreadPoolExecutor(max_workers=1, initializer=open_screen)
+
+
+def grab():
     """Picture of the Roblox window only; None if it is not in front."""
     if not roblox_focused():
         return None
-    hwnd = user32.GetForegroundWindow()
-    rect, origin = wintypes.RECT(), wintypes.POINT(0, 0)
-    user32.GetClientRect(hwnd, ctypes.byref(rect))
-    user32.ClientToScreen(hwnd, ctypes.byref(origin))
-    if rect.right < 10 or rect.bottom < 10:
+    left, top, width, height = window_area()
+    if width < 10 or height < 10:
         return None
-    raw = sct.grab({"left": origin.x, "top": origin.y,
-                    "width": rect.right, "height": rect.bottom})
-    img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
-    if full:
-        folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shots")
-        os.makedirs(folder, exist_ok=True)
-        img.save(os.path.join(folder, f"shot_{int(time.time() * 1000)}.png"))
-        return True
+    raw = screen.grab({"left": left, "top": top, "width": width, "height": height})
+    return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+
+
+def grab_jpeg():
+    img = grab()
+    if img is None:
+        return None
     if img.width > VIEW_WIDTH:
         img = img.resize((VIEW_WIDTH, img.height * VIEW_WIDTH // img.width))
     out = io.BytesIO()
@@ -403,35 +424,36 @@ def grab(sct, full=False):
     return out.getvalue()
 
 
-capture_thread = ThreadPoolExecutor(max_workers=1)
+def save_photo(img):
+    folder = os.path.join(HERE, "shots")
+    os.makedirs(folder, exist_ok=True)
+    img.save(os.path.join(folder, f"shot_{int(time.time() * 1000)}.png"))
 
 
 async def stream(ws, ready):
     """Send the next frame only after the phone shows the last one."""
     loop = asyncio.get_running_loop()
-    sct = await loop.run_in_executor(capture_thread, mss.mss)
     while not ws.closed:
         await ready.wait()
-        frame = await loop.run_in_executor(capture_thread, grab, sct)
+        frame = await loop.run_in_executor(capture_thread, grab_jpeg)
         if frame:
             ready.clear()
             await ws.send_bytes(frame)
         await asyncio.sleep(0.01 if frame else 0.3)
 
 
-async def take_shot(ws):
-    loop = asyncio.get_running_loop()
-    ok = await loop.run_in_executor(capture_thread, lambda: grab(mss.mss(), True))
-    await ws.send_str("photo saved on PC" if ok else "click the Roblox window first")
+async def take_photo(ws):
+    img = await asyncio.get_running_loop().run_in_executor(capture_thread, grab)
+    if img:
+        await asyncio.to_thread(save_photo, img)
+    await ws.send_str("photo saved on PC" if img else "click the Roblox window first")
 
 
+# ---------------- web server ----------------
 def local_ip():
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        sock.connect(("8.8.8.8", 80))
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.connect(("8.8.8.8", 80))      # sends nothing, only picks the network card
         return sock.getsockname()[0]
-    finally:
-        sock.close()
 
 
 def make_cert(cert_path, key_path):
@@ -452,9 +474,6 @@ def make_cert(cert_path, key_path):
                                 serialization.NoEncryption()))
 
 
-TOKEN = secrets.token_hex(3)   # so others on your Wi-Fi can't control your PC
-
-
 async def page(request):
     return web.Response(text=PAGE, content_type="text/html")
 
@@ -467,36 +486,28 @@ async def socket_handler(request):
     print("Phone connected")
     s.zoom = None
     ready = asyncio.Event()
-    streamer = asyncio.create_task(stream(ws, ready))
+    tasks = [asyncio.create_task(stream(ws, ready))]
     try:
         async for msg in ws:
             if msg.type == WSMsgType.TEXT:
                 m = json.loads(msg.data)
                 if "ready" in m:
                     ready.set()
-                elif "shot" in m:
-                    await take_shot(ws)
+                elif "shot" in m:      # in the background, so the controls keep working
+                    tasks.append(asyncio.create_task(take_photo(ws)))
                 else:
                     handle(m)
     finally:
-        streamer.cancel()
+        for task in tasks:
+            task.cancel()
         release_all()
         print("Phone disconnected")
     return ws
 
 
-async def watchdog():
-    # phone locked or Wi-Fi dropped: never leave a key stuck
-    while True:
-        await asyncio.sleep(0.1)
-        if (s.held or s.right) and time.monotonic() - s.last_msg > 0.3:
-            release_all()
-
-
 async def main():
     user32.SetProcessDPIAware()
-    here = os.path.dirname(os.path.abspath(__file__))
-    cert, pkey = (os.path.join(here, n) for n in ("gyro_cert.pem", "gyro_key.pem"))
+    cert, pkey = (os.path.join(HERE, n) for n in ("gyro_cert.pem", "gyro_key.pem"))
     if not (os.path.exists(cert) and os.path.exists(pkey)):
         make_cert(cert, pkey)
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
