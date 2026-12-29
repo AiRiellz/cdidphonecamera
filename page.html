@@ -1,0 +1,352 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Freecam Viewfinder</title>
+<style>
+  :root {
+    --j: min(200px, 48vmin);    /* joystick size */
+  }
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: #000;
+    color: #fff;
+    font: 600 15px sans-serif;
+    overflow: hidden;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  /* shared look of buttons and labels */
+  button, #st, #sbox {
+    position: fixed;
+    border: 0;
+    border-radius: 40px;
+    background: #0008;
+    color: #fff;
+    font: inherit;
+  }
+  button {
+    width: 64px;
+    height: 48px;
+  }
+
+  /* game picture and touchpad */
+  #view {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    background: #000;
+  }
+  #pad {
+    position: fixed;
+    left: 220px;
+    right: 184px;
+    top: 72px;
+    bottom: 24px;
+    border: 2px dashed #fff6;
+    border-radius: 20px;
+    background: #fff1;
+  }
+
+  /* top row */
+  #gyro   { left: 12px; top: 12px; width: 110px; }
+  #center { left: 130px; top: 12px; width: 90px; }
+  #full   { left: 12px; top: 64px; width: 90px; height: 40px; }
+  #shake  { left: 110px; top: 64px; width: 90px; height: 40px; }
+  #st     { left: 230px; top: 12px; padding: 14px; }
+  #sbox   { right: 12px; top: 12px; padding: 10px 14px; }
+  #look   { right: 12px; top: 110px; width: 150px; }
+
+  /* left side: speed buttons and joystick */
+  #faster { left: 12px; bottom: calc(var(--j) + 28px); width: 88px; }
+  #slower { left: 108px; bottom: calc(var(--j) + 28px); width: 88px; }
+  #stick {
+    position: fixed;
+    left: 12px;
+    bottom: 16px;
+    width: var(--j);
+    height: var(--j);
+    border-radius: 50%;
+    background: #0008;
+    border: 2px solid #fff6;
+    box-sizing: border-box;
+  }
+  #knob {
+    position: absolute;
+    left: calc(50% - 32px);
+    top: calc(50% - 32px);
+    width: 64px;
+    height: 64px;
+    border-radius: 50%;
+    background: #fffc;
+    pointer-events: none;
+  }
+
+  /* right side: movement buttons, zoom slider, shutter */
+  #shift { right: 104px; bottom: 148px; }
+  #up    { right: 104px; bottom: 92px; }
+  #down  { right: 104px; bottom: 28px; }
+  #zoom {
+    position: fixed;
+    right: 28px;
+    bottom: 132px;
+    width: 48px;
+    height: min(180px, calc(100vh - 200px));
+    border-radius: 24px;
+    background: #0008;
+    border: 2px solid #fff6;
+  }
+  #zknob {
+    position: absolute;
+    left: 4px;
+    top: calc(50% - 20px);
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+    background: #fffc;
+    pointer-events: none;
+  }
+  #shot {
+    right: 16px;
+    bottom: 44px;
+    width: 72px;
+    height: 72px;
+    background: #fff;
+    border: 5px solid #999;
+  }
+
+  /* button that is switched on */
+  .on { background: #d9a400; }
+
+  @media (orientation: portrait) {
+    #view  { object-fit: cover; }
+    #full  { top: 130px; }
+    #shake { left: 12px; top: 182px; }
+    #st    { left: 12px; top: 72px; }
+    #sbox  { top: 130px; }
+    #look  { top: 200px; }
+    #pad   { left: 12px; right: 88px; top: 260px; bottom: 260px; }
+  }
+</style>
+</head>
+<body>
+  <img id="view" alt="">
+
+  <button id="gyro">GYRO OFF</button>
+  <button id="center">CENTER</button>
+  <div id="st">connecting</div>
+  <div id="sbox">speed <input id="sens" type="range" min="200" max="2000" value="700"></div>
+  <button id="look">RIGHT CLICK: ON</button>
+  <button id="faster">FASTER</button>
+  <button id="slower">SLOWER</button>
+  <div id="pad"></div>
+  <button id="full">FULL</button>
+  <button id="shake">SHAKE</button>
+  <button id="shift">SHIFT</button>
+  <div id="stick">
+    <div id="knob"></div>
+  </div>
+  <button id="up">UP</button>
+  <button id="down">DOWN</button>
+  <div id="zoom">
+    <div id="zknob"></div>
+  </div>
+  <button id="shot"></button>
+
+<script>
+const $ = id => document.getElementById(id);
+const status = text => $("st").textContent = text;
+
+// everything the PC needs to know, sent with each sensor reading
+const keys = {
+  fw: false, bk: false, lf: false, rt: false,
+  up: false, down: false, shift: false,
+  faster: false, slower: false
+};
+let on = false, center = false, rmb = true, shake = false, zoom = 0;
+let px = 0, py = 0, touching = false;    // touchpad movement since the last message
+
+// ---- connection ----
+const ws = new WebSocket("wss://" + location.host + "/ws" + location.search);
+const send = o => {
+  if (ws.readyState === 1) ws.send(JSON.stringify(o));
+};
+let url = null;
+
+ws.binaryType = "blob";
+ws.onopen = () => {
+  status("connected");
+  send({ready: 1});
+};
+ws.onclose = () => status("disconnected, reload");
+ws.onmessage = e => {
+  if (typeof e.data === "string") {
+    status(e.data);
+    return;
+  }
+  if (url) URL.revokeObjectURL(url);
+  url = URL.createObjectURL(e.data);
+  $("view").src = url;
+};
+$("view").onload = () => send({ready: 1});
+
+// ---- motion sensors ----
+// held upright: turn the readings into the same axes as held sideways
+const axes = v => screen.orientation.type.startsWith("portrait")
+  ? [v.y, -v.x, v.z]
+  : [v.x, v.y, v.z];
+
+try {
+  const g = new Gyroscope({frequency: 60}), a = new GravitySensor({frequency: 60});
+  g.onreading = () => {
+    if (a.x == null) return;
+    send({
+      ...keys, on, center, rmb, shake, zoom, px, py,
+      pt: touching,
+      sens: +$("sens").value,
+      g: axes(g),
+      a: axes(a),
+      t: performance.now() / 1000
+    });
+    center = false;
+    px = py = 0;
+  };
+  g.onerror = a.onerror = e => status("sensor error: " + e.error.name);
+  g.start();
+  a.start();
+} catch (e) {
+  status("use Chrome and the https address");
+}
+
+// ---- screen ----
+async function goFull() {
+  try {
+    await document.documentElement.requestFullscreen();
+    await screen.orientation.lock(screen.orientation.type);
+  } catch (e) {}
+}
+
+// the phone drops the wake lock when you leave the page, so ask again on return
+async function stayAwake() {
+  try {
+    if (!document.hidden) await navigator.wakeLock.request("screen");
+  } catch (e) {}
+}
+
+stayAwake();
+document.onvisibilitychange = stayAwake;
+document.onfullscreenchange = () => $("full").classList.toggle("on", !!document.fullscreenElement);
+document.oncontextmenu = e => e.preventDefault();
+
+// ---- buttons ----
+$("gyro").onclick = () => {
+  on = !on;
+  center = true;
+  $("gyro").textContent = on ? "GYRO ON" : "GYRO OFF";
+  $("gyro").classList.toggle("on", on);
+  if (on) goFull();
+};
+$("full").onclick = () => document.fullscreenElement ? document.exitFullscreen() : goFull();
+$("center").onclick = () => center = true;
+$("shot").onclick = () => send({shot: 1});
+$("look").onclick = () => {
+  rmb = !rmb;
+  $("look").textContent = "RIGHT CLICK: " + (rmb ? "ON" : "OFF");
+};
+
+// tap for on, tap again for off
+$("shake").onpointerdown = () => {
+  shake = !shake;
+  $("shake").classList.toggle("on", shake);
+};
+$("shift").onpointerdown = () => {
+  keys.shift = !keys.shift;
+  $("shift").classList.toggle("on", keys.shift);
+};
+
+// on only while held
+for (const n of ["up", "down", "faster", "slower"]) {
+  const set = v => {
+    keys[n] = v;
+    $(n).classList.toggle("on", v);
+  };
+  finger($(n), () => set(true), () => {}, () => set(false));
+}
+
+// ---- drag controls ----
+// follow one finger on an element, even when it slides off the edge
+function finger(el, down, move, up = () => {}) {
+  let id = null;
+  el.onpointerdown = e => {
+    if (id !== null) return;
+    id = e.pointerId;
+    el.setPointerCapture(id);
+    down(e);
+  };
+  el.onpointermove = e => {
+    if (e.pointerId === id) move(e);
+  };
+  el.onpointerup = el.onpointercancel = el.onlostpointercapture = e => {
+    if (e.pointerId === id) {
+      id = null;
+      up();
+    }
+  };
+}
+
+// touchpad: drag to turn the camera
+let lx = 0, ly = 0;
+finger($("pad"),
+  e => {
+    touching = true;
+    lx = e.clientX;
+    ly = e.clientY;
+  },
+  e => {
+    px += e.clientX - lx;
+    py += e.clientY - ly;
+    lx = e.clientX;
+    ly = e.clientY;
+  },
+  () => touching = false);
+
+// joystick: push past about a third to press W A S D
+const stick = $("stick");
+
+function tilt(x, y) {
+  keys.lf = x < -.35;
+  keys.rt = x > .35;
+  keys.fw = y < -.35;
+  keys.bk = y > .35;
+  const reach = stick.clientWidth / 2 - 32;
+  $("knob").style.transform = `translate(${x * reach}px,${y * reach}px)`;
+}
+
+function drag(e) {
+  const r = stick.getBoundingClientRect(), h = r.width / 2;
+  const x = (e.clientX - r.left - h) / h,
+        y = (e.clientY - r.top - h) / h,
+        len = Math.max(1, Math.hypot(x, y));
+  tilt(x / len, y / len);
+}
+
+finger(stick, drag, drag, () => tilt(0, 0));
+
+// zoom slider: up = zoom in, down = zoom out, stays where you leave it
+function slide(e) {
+  const r = $("zoom").getBoundingClientRect();
+  const f = Math.max(0, Math.min(1, (e.clientY - r.top - 22) / (r.height - 44)));
+  zoom = Math.round((0.5 - f) * 40);    // -20 ... +20 scroll notches
+  $("zknob").style.top = `calc(${f * 100}% - ${f * 44}px)`;
+}
+
+finger($("zoom"), slide, slide);
+</script>
+</body>
+</html>
