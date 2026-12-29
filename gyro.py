@@ -32,7 +32,7 @@ from cryptography.x509.oid import NameOID
 
 # ---------------- settings ----------------
 PORT = 8443
-WINDOW_TITLE = "Roblox"  # exact title of the game window, nothing else is controlled
+WINDOW_TITLE = "Roblox"  # controls the window in front if its title contains this
 DEADZONE = 0.015         # rad/s, raise if the camera drifts
 PAD_SENS = 3             # touchpad: mouse pixels per pixel of finger drag
 TILT_SPEED = 45          # degrees per second your freecam rolls while Z/C held
@@ -97,7 +97,7 @@ def key(name, down):
 def roblox_focused():
     buf = ctypes.create_unicode_buffer(256)
     user32.GetWindowTextW(user32.GetForegroundWindow(), buf, 256)
-    return buf.value.strip().lower() == WINDOW_TITLE.lower()
+    return WINDOW_TITLE.lower() in buf.value.lower()
 
 
 def window_area():
