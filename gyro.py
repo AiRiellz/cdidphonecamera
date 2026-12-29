@@ -2,7 +2,7 @@
 Roblox freecam viewfinder on your Android phone (Windows PC, no injection).
 
 PC    : pip install aiohttp cryptography mss pillow
-Run   : python gyro_freecam_v3.py
+Run   : python gyro.py
 Phone : same Wi-Fi, open the printed https:// address in Chrome
         (certificate warning: Advanced -> Proceed). Hold upright, or sideways with the top LEFT.
 """
