@@ -1,5 +1,6 @@
 # cdidphonecamera
-50% Vibecoded Claude Slop
+
+STILL IN BETA! BUGS MAY OCCUR
 
 ## installation
 1. Click the green "<> Code" button above, then Download ZIP
