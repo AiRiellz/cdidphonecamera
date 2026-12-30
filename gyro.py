@@ -1,5 +1,5 @@
 """
-Roblox freecam viewfinder on your Android phone or iPhone (Windows PC or Mac, no injection).
+Roblox freecam viewfinder on your Android phone or iPhone (Windows PC, no injection).
 
 PC    : pip install -r requirements.txt
 Run   : python gyro.py
@@ -10,6 +10,7 @@ Photos: saved in a "shots" folder next to this file.
 """
 import asyncio
 import io
+import ctypes
 import datetime
 import ipaddress
 import json
@@ -19,9 +20,9 @@ import random
 import secrets
 import socket
 import ssl
-import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from ctypes import wintypes
 
 import mss
 from PIL import Image
@@ -30,11 +31,6 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
-
-if sys.platform == "darwin":
-    import mac as pc
-else:
-    import windows as pc
 
 # ---------------- settings ----------------
 PORT = 8443
@@ -74,21 +70,74 @@ def load_token():
 
 TOKEN = load_token()
 
+# ---------------- fake mouse and keyboard ----------------
+user32 = ctypes.windll.user32
+ULONG_PTR = ctypes.c_size_t
+
+MOVE, RIGHT_DOWN, RIGHT_UP, WHEEL = 0x0001, 0x0008, 0x0010, 0x0800
+SCANCODES = {"q": 0x10, "w": 0x11, "e": 0x12, "a": 0x1E, "s": 0x1F, "d": 0x20, "z": 0x2C,
+             "c": 0x2E, "arrow_up": 0x48, "arrow_down": 0x50, "shift": 0x2A}
 # control on the phone -> key on the PC
 PHONE_KEYS = {"fw": "w", "bk": "s", "lf": "a", "rt": "d", "up": "e", "down": "q",
               "shift": "shift", "faster": "arrow_up", "slower": "arrow_down"}
 
 
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG),
+                ("mouseData", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+                ("time", wintypes.DWORD), ("dwExtraInfo", ULONG_PTR)]
+
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD),
+                ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD),
+                ("dwExtraInfo", ULONG_PTR)]
+
+
+class _UNION(ctypes.Union):
+    _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT)]
+
+
+class INPUT(ctypes.Structure):
+    _fields_ = [("type", wintypes.DWORD), ("u", _UNION)]
+
+
+def send(inp):
+    user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+
+
+def mouse(flags, dx=0, dy=0, data=0):
+    send(INPUT(0, _UNION(mi=MOUSEINPUT(dx, dy, data & 0xFFFFFFFF, flags, 0, 0))))
+
+
+def key(name, down):
+    flags = 0x0008 | (0 if down else 0x0002)
+    if name.startswith("arrow_"):
+        flags |= 0x0001        # arrow keys are "extended" keys
+    send(INPUT(1, _UNION(ki=KEYBDINPUT(0, SCANCODES[name], flags, 0, 0))))
+
+
 # ---------------- game window ----------------
 def roblox_focused():
-    return WINDOW_TITLE.lower() in pc.front_title().lower()
+    buf = ctypes.create_unicode_buffer(256)
+    user32.GetWindowTextW(user32.GetForegroundWindow(), buf, 256)
+    return WINDOW_TITLE.lower() in buf.value.lower()
+
+
+def window_area():
+    """Left, top, width, height of the window in front, without its title bar."""
+    hwnd = user32.GetForegroundWindow()
+    rect, origin = wintypes.RECT(), wintypes.POINT(0, 0)
+    user32.GetClientRect(hwnd, ctypes.byref(rect))
+    user32.ClientToScreen(hwnd, ctypes.byref(origin))
+    return origin.x, origin.y, rect.right, rect.bottom
 
 
 def game_area():
     """Same, but None if Roblox is not in front or too small to capture."""
     if not roblox_focused():
         return None
-    area = pc.window_area()
+    area = window_area()
     return area if min(area[2:]) >= 10 else None
 
 
@@ -112,10 +161,10 @@ s = State()
 
 def set_key(name, want):
     if want and name not in s.held:
-        pc.key(name, True)
+        key(name, True)
         s.held.add(name)
     elif not want and name in s.held:
-        pc.key(name, False)
+        key(name, False)
         s.held.discard(name)
 
 
@@ -123,7 +172,7 @@ def release_all():
     for name in list(s.held):
         set_key(name, False)
     if s.right:
-        pc.right_button(False)
+        mouse(RIGHT_UP)
         s.right = False
     s.rx = s.ry = 0.0
     s.last_t = None
@@ -172,7 +221,7 @@ def handle(m):
         s.zoom = m["zoom"]
     if m["zoom"] != s.zoom and time.monotonic() - s.last_zoom > ZOOM_EVERY:
         step = 1 if m["zoom"] > s.zoom else -1
-        pc.scroll(step)
+        mouse(WHEEL, data=120 * step)
         s.zoom += step
         s.last_zoom = time.monotonic()
 
@@ -180,7 +229,10 @@ def handle(m):
     want_right = bool(m["rmb"] and (m["on"] or m["pt"] or m["px"] or m["py"]
                                     or m["shake"] or wob_x or wob_y))
     if want_right != s.right:
-        pc.right_button(want_right)
+        if want_right:           # the click must land inside the game
+            left, top, width, height = window_area()
+            user32.SetCursorPos(left + width // 2, top + height // 2)
+        mouse(RIGHT_DOWN if want_right else RIGHT_UP)
         s.right = want_right
 
     # touchpad and shake work with the gyro off too
@@ -201,7 +253,7 @@ def handle(m):
     s.rx -= dx
     s.ry -= dy
     if dx or dy:
-        pc.move_mouse(dx, dy)
+        mouse(MOVE, dx, dy)
 
     # tilt: hold Z / C until the game camera matches the phone
     err = math.remainder(roll - s.roll0 - s.game_roll, math.tau) if m["on"] else 0.0
@@ -222,13 +274,11 @@ async def watchdog():
 def open_screen():
     global screen, camera
     screen = mss.MSS()
-    camera = None
-    if sys.platform != "win32":
-        return
     try:
         import dxcam           # here, because it must load in the thread that uses it
         camera = dxcam.create(output_color="BGRA", processor_backend="numpy")
     except Exception as e:
+        camera = None
         print("Fast screen capture not available, using the slow one:", e)
 
 
@@ -242,7 +292,7 @@ def grab():
     if area is None:
         return None
     left, top, width, height = area
-    raw = pc.grab_photo(screen, {"left": left, "top": top, "width": width, "height": height})
+    raw = screen.grab({"left": left, "top": top, "width": width, "height": height})
     return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
 
 
@@ -443,7 +493,7 @@ async def socket_handler(request):
 
 
 async def main():
-    pc.setup()
+    user32.SetProcessDPIAware()
     ip = local_ip()
     prepare_certs(ip)
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

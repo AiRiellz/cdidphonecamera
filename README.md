@@ -4,18 +4,10 @@
 ## installation
 1. Click the green "<> Code" button above, then Download ZIP
 2. Unzip the project folder
-3. Start it:
-   - **Windows:** double-click `START.bat`.
-   - **Mac:** open Terminal, type `bash` and a space, drag `START.command` into the window, press Enter.
-
-### Mac, first time only
-1. If it says Python is needed, install it from the page that opens, then start again.
-2. In System Settings > Privacy & Security, switch on **Terminal** under both **Accessibility** (to control the game) and **Screen Recording** (to show it on your phone).
-3. Quit Terminal with Cmd+Q and start again.
-4. If macOS asks whether Python may accept incoming connections, click Allow.
+3. Double-click `START.bat`.
 
 ## on your phone
-Use the same Wi-Fi as the PC or Mac. The start window prints the addresses to open.
+Use the same Wi-Fi as the PC. `START.bat` prints the addresses to open.
 
 ### Android
 Open the "Open on your phone" address in Chrome. On the warning, tap Advanced, then Proceed.

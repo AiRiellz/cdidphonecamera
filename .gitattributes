@@ -1,2 +1,0 @@
-# macOS cannot run this with Windows line endings
-*.command text eol=lf

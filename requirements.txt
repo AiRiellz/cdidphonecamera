@@ -1,6 +1,5 @@
 aiohttp
 cryptography
-dxcam; sys_platform == "win32"
+dxcam
 mss
 pillow
-pyobjc-framework-Quartz; sys_platform == "darwin"
