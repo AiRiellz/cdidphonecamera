@@ -36,10 +36,13 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 PORT = 8443
 WINDOW_TITLE = "Roblox"  # controls the window in front if its title contains this
 DEADZONE = 0.015         # rad/s, raise if the camera drifts
-PAD_SENS = 3             # touchpad: mouse pixels per pixel of finger drag
 TILT_SPEED = 45          # degrees per second your freecam rolls while Z/C held
 SHAKE_STEPS = 2          # footsteps per second
+OIS_SHAKE = 3.5          # NO OIS vibration size, raise for more
+OIS_RATE = 18            # NO OIS jolts per second
 ZOOM_TIME = 0.35         # seconds a lens switch takes
+CRASH_ZOOM = 12          # scroll notches the CRASH button punches in
+CRASH_TIME = 0.1         # seconds the punch takes
 VIEW_WIDTH = 960         # phone picture width, lower = less lag
 VIEW_QUALITY = 55        # JPEG quality
 # ------------------------------------------
@@ -150,10 +153,15 @@ class State:
     glide_x = glide_y = 0.0   # aim still to be played out by the smoothing
     last_t = None
     last_msg = 0.0
+    tapping_until = 0.0    # CENTER is busy tapping C
+    tap_task = None
     zoom = 0               # scroll notches sent to the game so far
     zoom_x = zoom_v = 0.0  # eased zoom position and its speed
+    zoom_fast = False      # punching in or out for a crash zoom
     shake_x = shake_y = 0.0
     step = walking = noise_x = noise_y = 0.0
+    clock = next_jump = last_move = 0.0              # NO OIS effect
+    jitter_x = jitter_y = thud = thud_x = stride = 0.0
 
 
 s = State()
@@ -179,6 +187,24 @@ def release_all():
     s.shake_x = s.shake_y = s.walking = 0.0
 
 
+def no_stabiliser(m, dt):
+    """A phone with no OIS/EIS: every hand tremor shows, every footstep thumps."""
+    s.clock += dt
+    if s.clock >= s.next_jump:          # jump, don't glide: that is what looks raw
+        s.next_jump = s.clock + 1 / OIS_RATE
+        # always swing to the other side, so it rattles instead of wandering
+        s.jitter_x = math.copysign(random.uniform(0.5, 1) * OIS_SHAKE, -s.jitter_x)
+        if random.random() < 0.7:
+            s.jitter_y = math.copysign(random.uniform(0.5, 1) * OIS_SHAKE, -s.jitter_y)
+    s.thud *= math.exp(-12 * dt)
+    if m["fw"] or m["bk"] or m["lf"] or m["rt"] or m["dolly"]:
+        s.stride += dt * SHAKE_STEPS
+        if s.stride >= 1:
+            s.stride -= 1
+            s.thud, s.thud_x = 1.0, random.uniform(-2, 2)
+    return s.jitter_x + s.thud_x * s.thud, s.jitter_y + 4.5 * s.thud
+
+
 def shake(m, dt):
     """How far to nudge the mouse this frame for a handheld walking look.
     Built from an offset, so the camera does not drift away over time."""
@@ -192,15 +218,18 @@ def shake(m, dt):
         s.noise_y = 0.85 * s.noise_y + random.uniform(-0.5, 0.5)
         x = 7 * s.walking * math.sin(s.step / 2) + 2 * math.sin(s.step * 0.31) + s.noise_x
         y = 10 * s.walking * math.sin(s.step) + 2 * math.sin(s.step * 0.23) + s.noise_y
+    if m["ois"]:
+        ox, oy = no_stabiliser(m, dt)
+        x, y = x + ox, y + oy
     x, y = x * m["power"], y * m["power"]          # the shake slider on the phone
     dx, dy = x - s.shake_x, y - s.shake_y
     s.shake_x, s.shake_y = x, y
     return dx, dy
 
 
-def ease_zoom(target, dt):
+def ease_zoom(target, dt, seconds=ZOOM_TIME):
     """Scroll toward the target: slow start, fast middle, soft stop."""
-    w = 6 / ZOOM_TIME
+    w = 6 / seconds
     offset = s.zoom_x - target
     decay = math.exp(-w * dt)
     push = (s.zoom_v + w * offset) * dt
@@ -210,6 +239,17 @@ def ease_zoom(target, dt):
         step = 1 if s.zoom_x > s.zoom else -1
         mouse(WHEEL, data=120 * step)
         s.zoom += step
+
+
+async def tap_c_twice():
+    """Your freecam's double-tap on C, sent by the CENTER button."""
+    for _ in range(2):
+        if not roblox_focused():
+            return
+        key("c", True)
+        await asyncio.sleep(0.05)
+        key("c", False)
+        await asyncio.sleep(0.07)
 
 
 def handle(m):
@@ -228,16 +268,29 @@ def handle(m):
     dt = 0.0 if s.last_t is None else min(max(m["t"] - s.last_t, 0), 0.15)
     s.last_t = m["t"]
 
-    for control, name in PHONE_KEYS.items():
-        # dolly keeps its directions held, with shift for a slow, even pace
-        auto = control in m["dolly"] or (control == "shift" and bool(m["dolly"]))
-        set_key(name, m[control] or auto)
+    if m["ctap"]:
+        set_key("z", False)
+        set_key("c", False)
+        s.tapping_until = time.monotonic() + 0.35
+        s.tap_task = asyncio.get_running_loop().create_task(tap_c_twice())
 
-    ease_zoom(m["zoom"], dt)
+    # dolly keeps its directions held, with shift for a slow, even pace
+    want = {c: m[c] or c in m["dolly"] or (c == "shift" and bool(m["dolly"]))
+            for c in PHONE_KEYS}
+    for control, name in PHONE_KEYS.items():
+        set_key(name, want[control])
+
+    target = m["zoom"]
+    if m["crash"]:
+        target = max(target, min(target + CRASH_ZOOM, 20))     # 20 = top of the slider
+        s.zoom_fast = True
+    ease_zoom(target, dt, CRASH_TIME if s.zoom_fast else ZOOM_TIME)
+    if not m["crash"] and s.zoom == target:
+        s.zoom_fast = False
 
     wob_x, wob_y = shake(m, dt)
     want_right = bool(m["on"] or m["pt"] or m["px"] or m["py"]
-                      or m["shake"] or wob_x or wob_y or s.glide_x or s.glide_y)
+                      or m["shake"] or m["ois"] or wob_x or wob_y or s.glide_x or s.glide_y)
     if want_right != s.right:
         if want_right:           # the click must land inside the game
             left, top, width, height = window_area()
@@ -246,7 +299,7 @@ def handle(m):
         s.right = want_right
 
     # touchpad and shake work with the gyro off too
-    scale = PAD_SENS * m["sens"] / 700           # 700 = speed slider's starting value
+    scale = m["pad"]                 # pad slider: mouse pixels per pixel of finger drag
     s.rx += wob_x
     s.ry += wob_y
     s.glide_x += m["px"] * scale
@@ -269,13 +322,18 @@ def handle(m):
     s.ry += move_y
     s.glide_x -= move_x
     s.glide_y -= move_y
-    dx, dy = int(s.rx), int(s.ry)
-    s.rx -= dx
-    s.ry -= dy
-    if dx or dy:
-        mouse(MOVE, dx, dy)
+    # without stabilisation the picture moves in stiff little steps, not a glide
+    if not m["ois"] or time.monotonic() - s.last_move >= 1 / 30:
+        s.last_move = time.monotonic()
+        dx, dy = int(s.rx), int(s.ry)
+        s.rx -= dx
+        s.ry -= dy
+        if dx or dy:
+            mouse(MOVE, dx, dy)
 
     # tilt: hold Z / C until the game camera matches the phone
+    if time.monotonic() < s.tapping_until:
+        return                   # leave C alone until the double-tap is done
     err = math.remainder(roll - s.roll0 - s.game_roll, math.tau) if m["on"] else 0.0
     set_key("z", err > math.radians(1.5 if "z" in s.held else 6))
     set_key("c", err < -math.radians(1.5 if "c" in s.held else 6))
@@ -492,6 +550,7 @@ async def socket_handler(request):
     await ws.prepare(request)
     print("Phone connected")
     s.zoom, s.zoom_x, s.zoom_v = 0, 0.0, 0.0      # a fresh page starts at 1.0
+    s.zoom_fast = False
     ready = asyncio.Event()
     tasks = [asyncio.create_task(stream(ws, ready))]
     try:

@@ -65,8 +65,9 @@
   #full   { left: 12px; top: 64px; width: 90px; height: 40px; }
   #shake  { left: 110px; top: 64px; width: 90px; height: 40px; }
   #st     { left: 230px; top: 12px; padding: 14px; }
-  #sbox   { right: 12px; top: 12px; padding: 8px 14px; border-radius: 20px; text-align: right; }
-  #sbox input { width: 86px; vertical-align: middle; }
+  #sbox   { right: 12px; top: 12px; padding: 6px 14px; border-radius: 20px; text-align: right;
+            font-size: 13px; line-height: 18px; }
+  #sbox input { width: 86px; height: 16px; margin: 0; vertical-align: middle; }
 
   /* left side: speed buttons and joystick */
   #faster { left: 12px; bottom: calc(var(--j) + 28px); width: 88px; }
@@ -176,6 +177,10 @@
   #credits[hidden] { display: none; }
   #warn { font-size: min(24px, 6vw); line-height: 1.3; color: #fc0; }
 
+  #ois { left: 232px; top: 82px; width: 90px; height: 40px; }
+
+  #crash { right: 196px; top: 82px; width: 90px; height: 40px; }
+
   /* button that is switched on */
   .on { background: #d9a400; }
 
@@ -184,9 +189,11 @@
     #full  { top: 130px; }
     #shake { left: 12px; top: 182px; }
     #st    { left: 12px; top: 72px; }
-    #sbox  { top: 130px; }
+    #sbox  { top: 118px; }
     #pad   { left: 12px; right: 88px; top: 268px; bottom: 316px; }
     #dolly { right: 12px; top: 214px; width: 150px; }
+    #ois   { left: 20px; top: 276px; }
+    #crash { right: 100px; top: 276px; }
     #lens  { left: 12px; right: 88px; bottom: 260px; }
   }
 </style>
@@ -197,7 +204,8 @@
   <button id="gyro">GYRO OFF</button>
   <button id="center">CENTER</button>
   <div id="st">connecting</div>
-  <div id="sbox">speed <input id="sens" type="range" min="200" max="2000" value="700"><br>
+  <div id="sbox">gyro <input id="sens" type="range" min="100" max="3000" value="700"><br>
+    pad <input id="padsens" type="range" min="0.5" max="8" step="0.5" value="3"><br>
     shake <input id="power" type="range" min="0" max="6" step="0.5" value="3"><br>
     smooth <input id="smooth" type="range" min="0" max="10" step="1" value="0"></div>
   <button id="faster">FASTER</button>
@@ -234,6 +242,8 @@
     <br>
     <small>tap to continue</small>
   </div>
+  <button id="ois">NO OIS</button>
+  <button id="crash">CRASH</button>
   <div id="lens">
     <button data-zoom="-6">0.5</button>
     <button data-zoom="0" class="on">1.0</button>
@@ -315,13 +325,14 @@ function sendControls(motion) {
   send({
     ...keys, shake, zoom, px, py,
     power: +$("power").value,
-    smooth: +$("smooth").value, dolly,
+    smooth: +$("smooth").value, dolly, ois, crash, ctap,
     pt: touching,
-    sens: +$("sens").value,
+    sens: +$("sens").value, pad: +$("padsens").value,
     t: performance.now() / 1000,
     ...motion
   });
   px = py = 0;
+  ctap = false;
 }
 
 // g = turning speed in rad/s, a = world "up", both in phone axes
@@ -437,7 +448,10 @@ $("gyro").onclick = async () => {
   if (on) goFull();
 };
 $("full").onclick = () => document.fullscreenElement ? document.exitFullscreen() : goFull();
-$("center").onclick = () => center = true;
+$("center").onclick = () => {
+  center = true;
+  ctap = true;           // the PC also taps C twice
+};
 $("shot").onclick = () => send({shot: 1});
 
 // tap for on, tap again for off
@@ -469,6 +483,20 @@ $("dolly").onpointerdown = () => {
     if (!dolly.length) dolly = ["fw"];
   }
   $("dolly").classList.toggle("on", dolly.length > 0);
+};
+
+// NO OIS: looks like a phone filming with no stabiliser. The shake slider sets how much
+let ois = false, ctap = false;
+$("ois").onpointerdown = () => {
+  ois = !ois;
+  $("ois").classList.toggle("on", ois);
+};
+
+// crash zoom: tap to punch in fast, tap again to snap back
+let crash = false;
+$("crash").onpointerdown = () => {
+  crash = !crash;
+  $("crash").classList.toggle("on", crash);
 };
 
 // ---- drag controls ----
