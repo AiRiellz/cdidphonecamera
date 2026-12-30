@@ -6,6 +6,11 @@
 2. Unzip the project folder
 3. Double-click `START.bat`.
 
+### updates
+`START.bat` checks for a new version and asks before installing it. Your link, certificates and `shots/` are kept.
+
+To release one, raise the number in `VERSION` (like `7.3`) and push to `main`.
+
 ## on your phone
 Use the same Wi-Fi as the PC. `START.bat` prints the addresses to open.
 

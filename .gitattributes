@@ -1,0 +1,3 @@
+# cmd needs CRLF, also inside the GitHub ZIP the updater downloads
+*.bat -text
+VERSION -text
