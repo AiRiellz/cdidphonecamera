@@ -38,9 +38,8 @@ WINDOW_TITLE = "Roblox"  # controls the window in front if its title contains th
 DEADZONE = 0.015         # rad/s, raise if the camera drifts
 PAD_SENS = 3             # touchpad: mouse pixels per pixel of finger drag
 TILT_SPEED = 45          # degrees per second your freecam rolls while Z/C held
-SHAKE_STRENGTH = 3.0     # walking shake: 2.0 = double, 0.5 = half
 SHAKE_STEPS = 2          # footsteps per second
-ZOOM_EVERY = 0.03        # seconds between scroll notches
+ZOOM_TIME = 0.35         # seconds a lens switch takes
 VIEW_WIDTH = 960         # phone picture width, lower = less lag
 VIEW_QUALITY = 55        # JPEG quality
 # ------------------------------------------
@@ -148,10 +147,11 @@ class State:
     roll0 = 0.0            # phone tilt that counts as level
     game_roll = 0.0        # estimated tilt of the game camera
     rx = ry = 0.0          # mouse movement not sent yet
+    glide_x = glide_y = 0.0   # aim still to be played out by the smoothing
     last_t = None
     last_msg = 0.0
-    last_zoom = 0.0
-    zoom = None            # slider position the game has caught up to
+    zoom = 0               # scroll notches sent to the game so far
+    zoom_x = zoom_v = 0.0  # eased zoom position and its speed
     shake_x = shake_y = 0.0
     step = walking = noise_x = noise_y = 0.0
 
@@ -174,7 +174,7 @@ def release_all():
     if s.right:
         mouse(RIGHT_UP)
         s.right = False
-    s.rx = s.ry = 0.0
+    s.rx = s.ry = s.glide_x = s.glide_y = 0.0
     s.last_t = None
     s.shake_x = s.shake_y = s.walking = 0.0
 
@@ -184,7 +184,7 @@ def shake(m, dt):
     Built from an offset, so the camera does not drift away over time."""
     x = y = 0.0
     if m["shake"]:
-        moving = m["fw"] or m["bk"] or m["lf"] or m["rt"]
+        moving = m["fw"] or m["bk"] or m["lf"] or m["rt"] or m["dolly"]
         # full bounce while walking, only a gentle hand wobble when still
         s.walking += ((1.0 if moving else 0.15) - s.walking) * min(1.0, dt * 4)
         s.step += dt * 2 * math.pi * SHAKE_STEPS
@@ -192,10 +192,24 @@ def shake(m, dt):
         s.noise_y = 0.85 * s.noise_y + random.uniform(-0.5, 0.5)
         x = 7 * s.walking * math.sin(s.step / 2) + 2 * math.sin(s.step * 0.31) + s.noise_x
         y = 10 * s.walking * math.sin(s.step) + 2 * math.sin(s.step * 0.23) + s.noise_y
-    x, y = x * SHAKE_STRENGTH, y * SHAKE_STRENGTH
+    x, y = x * m["power"], y * m["power"]          # the shake slider on the phone
     dx, dy = x - s.shake_x, y - s.shake_y
     s.shake_x, s.shake_y = x, y
     return dx, dy
+
+
+def ease_zoom(target, dt):
+    """Scroll toward the target: slow start, fast middle, soft stop."""
+    w = 6 / ZOOM_TIME
+    offset = s.zoom_x - target
+    decay = math.exp(-w * dt)
+    push = (s.zoom_v + w * offset) * dt
+    s.zoom_v = (s.zoom_v - w * push) * decay
+    s.zoom_x = target + (offset + push) * decay     # stays stable on slow frames
+    while round(s.zoom_x) != s.zoom:
+        step = 1 if s.zoom_x > s.zoom else -1
+        mouse(WHEEL, data=120 * step)
+        s.zoom += step
 
 
 def handle(m):
@@ -215,19 +229,15 @@ def handle(m):
     s.last_t = m["t"]
 
     for control, name in PHONE_KEYS.items():
-        set_key(name, m[control])
+        # dolly keeps its directions held, with shift for a slow, even pace
+        auto = control in m["dolly"] or (control == "shift" and bool(m["dolly"]))
+        set_key(name, m[control] or auto)
 
-    if s.zoom is None:
-        s.zoom = m["zoom"]
-    if m["zoom"] != s.zoom and time.monotonic() - s.last_zoom > ZOOM_EVERY:
-        step = 1 if m["zoom"] > s.zoom else -1
-        mouse(WHEEL, data=120 * step)
-        s.zoom += step
-        s.last_zoom = time.monotonic()
+    ease_zoom(m["zoom"], dt)
 
     wob_x, wob_y = shake(m, dt)
-    want_right = bool(m["rmb"] and (m["on"] or m["pt"] or m["px"] or m["py"]
-                                    or m["shake"] or wob_x or wob_y))
+    want_right = bool(m["on"] or m["pt"] or m["px"] or m["py"]
+                      or m["shake"] or wob_x or wob_y or s.glide_x or s.glide_y)
     if want_right != s.right:
         if want_right:           # the click must land inside the game
             left, top, width, height = window_area()
@@ -237,8 +247,10 @@ def handle(m):
 
     # touchpad and shake work with the gyro off too
     scale = PAD_SENS * m["sens"] / 700           # 700 = speed slider's starting value
-    s.rx += m["px"] * scale + wob_x
-    s.ry += m["py"] * scale + wob_y
+    s.rx += wob_x
+    s.ry += wob_y
+    s.glide_x += m["px"] * scale
+    s.glide_y += m["py"] * scale
     if m["on"]:
         # aim: measured against gravity, so it stays correct when the phone tilts
         gx, gy, gz = m["g"]
@@ -246,9 +258,17 @@ def handle(m):
         rn = math.hypot(ux, uy)
         pitch = (gx * uy - gy * ux) / rn if rn > 0.2 else 0.0   # + = aiming up
         if abs(yaw) > DEADZONE:
-            s.rx -= yaw * dt * m["sens"]
+            s.glide_x -= yaw * dt * m["sens"]
         if abs(pitch) > DEADZONE:
-            s.ry -= pitch * dt * m["sens"]
+            s.glide_y -= pitch * dt * m["sens"]
+    # smooth slider: play the aim out gradually instead of all at once
+    part = 1 - math.exp(-dt / (m["smooth"] * 0.05)) if m["smooth"] else 1.0
+    move_x = s.glide_x if abs(s.glide_x) < 0.5 else s.glide_x * part
+    move_y = s.glide_y if abs(s.glide_y) < 0.5 else s.glide_y * part
+    s.rx += move_x
+    s.ry += move_y
+    s.glide_x -= move_x
+    s.glide_y -= move_y
     dx, dy = int(s.rx), int(s.ry)
     s.rx -= dx
     s.ry -= dy
@@ -471,7 +491,7 @@ async def socket_handler(request):
     ws = web.WebSocketResponse(compress=False)   # JPEGs are already compressed
     await ws.prepare(request)
     print("Phone connected")
-    s.zoom = None
+    s.zoom, s.zoom_x, s.zoom_v = 0, 0.0, 0.0      # a fresh page starts at 1.0
     ready = asyncio.Event()
     tasks = [asyncio.create_task(stream(ws, ready))]
     try:
@@ -492,6 +512,18 @@ async def socket_handler(request):
     return ws
 
 
+def print_qr(link):
+    """Point the phone camera at this instead of typing the link."""
+    try:
+        import qrcode
+    except ImportError:
+        print("No QR code yet. Run once: pip install qrcode")
+        return
+    qr = qrcode.QRCode(border=2)
+    qr.add_data(link)
+    qr.print_ascii(invert=True)         # for a dark terminal window
+
+
 async def main():
     user32.SetProcessDPIAware()
     ip = local_ip()
@@ -506,7 +538,12 @@ async def main():
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", PORT, ssl_context=tls).start()
     print(f"iPhone, first time only (see README):  https://{ip}:{PORT}/cert")
-    print(f"Open on your phone:  https://{ip}:{PORT}/?k={TOKEN}")
+    link = f"https://{ip}:{PORT}/?k={TOKEN}"
+    print_qr(link)
+    print("This program is FREE. If you paid for it, you got scammed.")
+    print("Created by AiRiellz and aoderu")
+    print("Big Thanks to Tester: pincinvisuals, jangzzproduction, imuqaT, adelard, 4stjestic")
+    print(f"Scan the QR code or open on your phone:  {link}")
     try:
         await watchdog()
     finally:

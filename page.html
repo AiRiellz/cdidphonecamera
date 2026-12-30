@@ -53,7 +53,7 @@
     left: 220px;
     right: 184px;
     top: 72px;
-    bottom: 24px;
+    bottom: 84px;
     border: 2px dashed #fff6;
     border-radius: 20px;
     background: #fff1;
@@ -65,8 +65,8 @@
   #full   { left: 12px; top: 64px; width: 90px; height: 40px; }
   #shake  { left: 110px; top: 64px; width: 90px; height: 40px; }
   #st     { left: 230px; top: 12px; padding: 14px; }
-  #sbox   { right: 12px; top: 12px; padding: 10px 14px; }
-  #look   { right: 88px; top: 72px; width: 92px; padding: 0; }    /* between touchpad and zoom */
+  #sbox   { right: 12px; top: 12px; padding: 8px 14px; border-radius: 20px; text-align: right; }
+  #sbox input { width: 86px; vertical-align: middle; }
 
   /* left side: speed buttons and joystick */
   #faster { left: 12px; bottom: calc(var(--j) + 28px); width: 88px; }
@@ -102,7 +102,7 @@
     right: 28px;
     bottom: 132px;
     width: 48px;
-    height: min(180px, calc(100vh - 200px));
+    height: min(180px, calc(100vh - 232px));
     border-radius: 24px;
     background: #0008;
     border: 2px solid #fff6;
@@ -126,6 +126,55 @@
     border: 5px solid #999;
   }
 
+  /* lens buttons under the touchpad */
+  #lens {
+    position: fixed;
+    left: 220px;
+    right: 184px;
+    bottom: 24px;
+    display: flex;
+    justify-content: center;
+    gap: 8px;
+    pointer-events: none;
+  }
+  #lens button {
+    position: static;
+    width: 48px;
+    height: 48px;
+    padding: 0;
+    border-radius: 50%;
+    pointer-events: auto;
+  }
+  #lens button.on { background: #d9a400; color: #000; }
+
+  #free {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 3px;
+    text-align: center;
+    font-size: 11px;
+    text-shadow: 0 0 4px #000;
+    pointer-events: none;
+  }
+
+  #dolly { right: 88px; top: 100px; width: 92px; }
+
+  /* credits, shown when the page opens */
+  #credits {
+    position: fixed;
+    inset: 0;
+    z-index: 10;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    background: #000e;
+    text-align: center;
+    line-height: 1.6;
+  }
+  #credits[hidden] { display: none; }
+
   /* button that is switched on */
   .on { background: #d9a400; }
 
@@ -135,8 +184,9 @@
     #shake { left: 12px; top: 182px; }
     #st    { left: 12px; top: 72px; }
     #sbox  { top: 130px; }
-    #look  { right: 12px; top: 200px; width: 150px; }
-    #pad   { left: 12px; right: 88px; top: 260px; bottom: 260px; }
+    #pad   { left: 12px; right: 88px; top: 268px; bottom: 316px; }
+    #dolly { right: 12px; top: 214px; width: 150px; }
+    #lens  { left: 12px; right: 88px; bottom: 260px; }
   }
 </style>
 </head>
@@ -146,8 +196,9 @@
   <button id="gyro">GYRO OFF</button>
   <button id="center">CENTER</button>
   <div id="st">connecting</div>
-  <div id="sbox">speed <input id="sens" type="range" min="200" max="2000" value="700"></div>
-  <button id="look">RIGHT CLICK: ON</button>
+  <div id="sbox">speed <input id="sens" type="range" min="200" max="2000" value="700"><br>
+    shake <input id="power" type="range" min="0" max="6" step="0.5" value="3"><br>
+    smooth <input id="smooth" type="range" min="0" max="10" step="1" value="0"></div>
   <button id="faster">FASTER</button>
   <button id="slower">SLOWER</button>
   <div id="pad"></div>
@@ -163,6 +214,26 @@
     <div id="zknob"></div>
   </div>
   <button id="shot"></button>
+  <div id="free">This program is FREE. If you paid for it, you got scammed.</div>
+  <button id="dolly">DOLLY</button>
+  <div id="credits" onclick="this.hidden = true">
+    <b>Created by AiRiellz and Aoderu</b>
+    <br>
+    <div>Big Thanks to Tester</div>
+    <div>pincinvisuals</div>
+    <div>jangzzproduction</div>
+    <div>imuqaT</div>
+    <div>adelard</div>
+    <div>4stjestic</div>
+    <br>
+    <small>tap to continue</small>
+  </div>
+  <div id="lens">
+    <button data-zoom="-6">0.5</button>
+    <button data-zoom="0" class="on">1.0</button>
+    <button data-zoom="6">2.0</button>
+    <button data-zoom="14">5.0</button>
+  </div>
 
 <script>
 const $ = id => document.getElementById(id);
@@ -174,7 +245,7 @@ const keys = {
   up: false, down: false, shift: false,
   faster: false, slower: false
 };
-let on = false, center = false, rmb = true, shake = false, zoom = 0;
+let on = false, center = false, shake = false, zoom = 0;
 let px = 0, py = 0, touching = false;    // touchpad movement since the last message
 
 // ---- connection ----
@@ -236,7 +307,9 @@ let lastMotion = -1000, gotMotion = false;
 
 function sendControls(motion) {
   send({
-    ...keys, rmb, shake, zoom, px, py,
+    ...keys, shake, zoom, px, py,
+    power: +$("power").value,
+    smooth: +$("smooth").value, dolly,
     pt: touching,
     sens: +$("sens").value,
     t: performance.now() / 1000,
@@ -360,10 +433,6 @@ $("gyro").onclick = async () => {
 $("full").onclick = () => document.fullscreenElement ? document.exitFullscreen() : goFull();
 $("center").onclick = () => center = true;
 $("shot").onclick = () => send({shot: 1});
-$("look").onclick = () => {
-  rmb = !rmb;
-  $("look").textContent = "RIGHT CLICK: " + (rmb ? "ON" : "OFF");
-};
 
 // tap for on, tap again for off
 $("shake").onpointerdown = () => {
@@ -383,6 +452,18 @@ for (const n of ["up", "down", "faster", "slower"]) {
   };
   finger($(n), () => set(true), () => {}, () => set(false));
 }
+
+// dolly: keeps moving on its own, in the direction the joystick points when tapped
+let dolly = [];
+$("dolly").onpointerdown = () => {
+  if (dolly.length) {
+    dolly = [];
+  } else {
+    dolly = ["fw", "bk", "lf", "rt"].filter(n => keys[n]);
+    if (!dolly.length) dolly = ["fw"];
+  }
+  $("dolly").classList.toggle("on", dolly.length > 0);
+};
 
 // ---- drag controls ----
 // follow one finger on an element, even when it slides off the edge
@@ -443,12 +524,24 @@ function drag(e) {
 
 finger(stick, drag, drag, () => tilt(0, 0));
 
+// zoom: -20 ... +20 scroll notches from where the game started
+const lenses = document.querySelectorAll("#lens button");
+
+function setZoom(value) {
+  zoom = value;
+  const f = 0.5 - value / 40;           // knob position, 0 = top
+  $("zknob").style.top = `calc(${f * 100}% - ${f * 44}px)`;
+  for (const b of lenses) b.classList.toggle("on", +b.dataset.zoom === value);
+}
+
+// lens buttons: change data-zoom above to match your freecam
+for (const b of lenses) b.onpointerdown = () => setZoom(+b.dataset.zoom);
+
 // zoom slider: up = zoom in, down = zoom out, stays where you leave it
 function slide(e) {
   const r = $("zoom").getBoundingClientRect();
   const f = Math.max(0, Math.min(1, (e.clientY - r.top - 22) / (r.height - 44)));
-  zoom = Math.round((0.5 - f) * 40);    // -20 ... +20 scroll notches
-  $("zknob").style.top = `calc(${f * 100}% - ${f * 44}px)`;
+  setZoom(Math.round((0.5 - f) * 40));
 }
 
 finger($("zoom"), slide, slide);
