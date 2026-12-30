@@ -1,5 +1,5 @@
 # cdidphonecamera
-100% Vibecoded Claude Slop
+50% Vibecoded Claude Slop
 
 ## installation
 1. Click the green "<> Code" button above, then Download ZIP
