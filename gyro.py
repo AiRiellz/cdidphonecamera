@@ -17,9 +17,11 @@ import json
 import math
 import os
 import random
+import re
 import secrets
 import socket
 import ssl
+import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
@@ -442,6 +444,33 @@ def local_ip():
         return sock.getsockname()[0]
 
 
+def usb_ip(report=None):
+    """The PC's address on a USB-tethered phone, or None."""
+    if report is None:
+        try:
+            report = subprocess.run(["ipconfig", "/all"], capture_output=True, text=True,
+                                    errors="ignore", timeout=10).stdout
+        except (OSError, subprocess.SubprocessError):
+            return None
+    # one block per network adapter; its title is the only line not indented
+    for block in re.split(r"\n(?=\S)", report):
+        if "Remote NDIS" in block or "Apple Mobile Device" in block:    # Android / iPhone
+            found = re.search(r"IPv4[^\n:]*:\s*([\d.]+)", block)
+            if found and not found[1].startswith("169.254."):
+                return found[1]
+    return None
+
+
+def addresses():
+    """Where the phone can reach this PC, USB first."""
+    found = [usb_ip()]
+    try:
+        found.append(local_ip())             # Wi-Fi or cable to the router
+    except OSError:
+        pass                                 # no internet connection
+    return list(dict.fromkeys(ip for ip in found if ip))
+
+
 def cert_builder(name, issuer, public_key, days):
     now = datetime.datetime.now(datetime.timezone.utc)
     return (x509.CertificateBuilder()
@@ -502,23 +531,24 @@ def make_ca():
     return cert, k
 
 
-def made_for(cert, ca, ip):
-    """Is this website certificate signed by our CA and for this address?"""
+def made_for(cert, ca, ips):
+    """Is this website certificate signed by our CA and for these addresses?"""
     try:
         cert.verify_directly_issued_by(ca)
         names = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
     except Exception:           # wrong signer, or one from before iPhone support
         return False
-    return ipaddress.ip_address(ip) in names.get_values_for_type(x509.IPAddress)
+    known = names.get_values_for_type(x509.IPAddress)
+    return all(ipaddress.ip_address(ip) in known for ip in ips)
 
 
-def prepare_certs(ip):
+def prepare_certs(ips):
     """Phone browsers only give gyro access to https pages.
     A new PC address gets a new website certificate, but the CA stays the same,
     so an iPhone that trusts it does not need to install it again."""
     ca, ca_key = load_pair(CA_CERT, CA_KEY) or make_ca()
     site = load_pair(SITE_CERT, SITE_KEY)
-    if site and made_for(site[0], ca, ip):
+    if site and made_for(site[0], ca, ips):
         return
     k = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     cert = (cert_builder("gyro-freecam", "gyro-freecam CA", k.public_key(), 365)
@@ -527,7 +557,7 @@ def prepare_certs(ip):
             .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]),
                            critical=False)
             .add_extension(x509.SubjectAlternativeName(
-                [x509.IPAddress(ipaddress.ip_address(ip))]), critical=False)
+                [x509.IPAddress(ipaddress.ip_address(ip)) for ip in ips]), critical=False)
             .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(
                 ca_key.public_key()), critical=False)
             .sign(ca_key, hashes.SHA256()))
@@ -585,8 +615,13 @@ def print_qr(link):
 
 async def main():
     user32.SetProcessDPIAware()
-    ip = local_ip()
-    prepare_certs(ip)
+    ips = addresses()
+    if not ips:
+        print("No network. Connect Wi-Fi, or plug in the phone and turn on USB tethering.")
+        return
+    ip = ips[0]
+    usb = ip == usb_ip()
+    prepare_certs(ips)
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(SITE_CERT, SITE_KEY)
 
@@ -598,6 +633,9 @@ async def main():
     await web.TCPSite(runner, "0.0.0.0", PORT, ssl_context=tls).start()
     print(f"iPhone, first time only (see README):  https://{ip}:{PORT}/cert")
     link = f"https://{ip}:{PORT}/?k={TOKEN}"
+    print("Connection: USB" if usb else "Connection: network (no USB tethering found)")
+    for other in ips[1:]:
+        print(f"Or over Wi-Fi:  https://{other}:{PORT}/?k={TOKEN}")
     print_qr(link)
     print("This program is FREE. If you paid for it, you got scammed.")
     print("Created by AiRiellz and aoderu")
