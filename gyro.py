@@ -24,7 +24,7 @@ import ssl
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
-from ctypes import wintypes
+import sys
 
 import mss
 from PIL import Image
@@ -74,75 +74,105 @@ def load_token():
 
 TOKEN = load_token()
 
-# ---------------- fake mouse and keyboard ----------------
-user32 = ctypes.windll.user32
-ULONG_PTR = ctypes.c_size_t
-
+# ---------------- platform input and game window ----------------
 MOVE, RIGHT_DOWN, RIGHT_UP, WHEEL = 0x0001, 0x0008, 0x0010, 0x0800
-SCANCODES = {"q": 0x10, "w": 0x11, "e": 0x12, "a": 0x1E, "s": 0x1F, "d": 0x20, "z": 0x2C,
-             "c": 0x2E, "arrow_up": 0x48, "arrow_down": 0x50, "shift": 0x2A}
-# control on the phone -> key on the PC
-PHONE_KEYS = {"fw": "w", "bk": "s", "lf": "a", "rt": "d", "up": "e", "down": "q",
-              "shift": "shift", "faster": "arrow_up", "slower": "arrow_down"}
 
+# control on the phone -> key on the computer
+PHONE_KEYS = {
+    "fw": "w", "bk": "s", "lf": "a", "rt": "d",
+    "up": "e", "down": "q", "shift": "shift",
+    "faster": "arrow_up", "slower": "arrow_down",
+}
 
-class MOUSEINPUT(ctypes.Structure):
-    _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG),
-                ("mouseData", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
-                ("time", wintypes.DWORD), ("dwExtraInfo", ULONG_PTR)]
+if sys.platform == "darwin":
+    from macos_backend import (
+        key, mouse, roblox_focused, window_area, game_area,
+        center_cursor, set_process_dpi_aware,
+    )
 
+elif sys.platform == "win32":
+    from ctypes import wintypes
 
-class KEYBDINPUT(ctypes.Structure):
-    _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD),
-                ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD),
-                ("dwExtraInfo", ULONG_PTR)]
+    user32 = ctypes.windll.user32
+    ULONG_PTR = ctypes.c_size_t
 
+    SCANCODES = {
+        "q": 0x10, "w": 0x11, "e": 0x12,
+        "a": 0x1E, "s": 0x1F, "d": 0x20,
+        "z": 0x2C, "c": 0x2E,
+        "arrow_up": 0x48, "arrow_down": 0x50, "shift": 0x2A,
+    }
 
-class _UNION(ctypes.Union):
-    _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT)]
+    class MOUSEINPUT(ctypes.Structure):
+        _fields_ = [
+            ("dx", wintypes.LONG), ("dy", wintypes.LONG),
+            ("mouseData", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+            ("time", wintypes.DWORD), ("dwExtraInfo", ULONG_PTR),
+        ]
 
+    class KEYBDINPUT(ctypes.Structure):
+        _fields_ = [
+            ("wVk", wintypes.WORD), ("wScan", wintypes.WORD),
+            ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD),
+            ("dwExtraInfo", ULONG_PTR),
+        ]
 
-class INPUT(ctypes.Structure):
-    _fields_ = [("type", wintypes.DWORD), ("u", _UNION)]
+    class _UNION(ctypes.Union):
+        _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT)]
 
+    class INPUT(ctypes.Structure):
+        _fields_ = [("type", wintypes.DWORD), ("u", _UNION)]
 
-def send(inp):
-    user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+    def send(inp):
+        user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
 
+    def mouse(flags, dx=0, dy=0, data=0):
+        send(INPUT(
+            0,
+            _UNION(mi=MOUSEINPUT(dx, dy, data & 0xFFFFFFFF, flags, 0, 0)),
+        ))
 
-def mouse(flags, dx=0, dy=0, data=0):
-    send(INPUT(0, _UNION(mi=MOUSEINPUT(dx, dy, data & 0xFFFFFFFF, flags, 0, 0))))
+    def key(name, down):
+        flags = 0x0008 | (0 if down else 0x0002)
+        if name.startswith("arrow_"):
+            flags |= 0x0001
+        send(INPUT(
+            1,
+            _UNION(ki=KEYBDINPUT(0, SCANCODES[name], flags, 0, 0)),
+        ))
 
+    def roblox_focused():
+        buf = ctypes.create_unicode_buffer(256)
+        user32.GetWindowTextW(
+            user32.GetForegroundWindow(), buf, 256
+        )
+        return WINDOW_TITLE.lower() in buf.value.lower()
 
-def key(name, down):
-    flags = 0x0008 | (0 if down else 0x0002)
-    if name.startswith("arrow_"):
-        flags |= 0x0001        # arrow keys are "extended" keys
-    send(INPUT(1, _UNION(ki=KEYBDINPUT(0, SCANCODES[name], flags, 0, 0))))
+    def window_area():
+        """Left, top, width, height of the foreground window's client area."""
+        hwnd = user32.GetForegroundWindow()
+        rect, origin = wintypes.RECT(), wintypes.POINT(0, 0)
+        user32.GetClientRect(hwnd, ctypes.byref(rect))
+        user32.ClientToScreen(hwnd, ctypes.byref(origin))
+        return origin.x, origin.y, rect.right, rect.bottom
 
+    def game_area():
+        if not roblox_focused():
+            return None
+        area = window_area()
+        return area if min(area[2:]) >= 10 else None
 
-# ---------------- game window ----------------
-def roblox_focused():
-    buf = ctypes.create_unicode_buffer(256)
-    user32.GetWindowTextW(user32.GetForegroundWindow(), buf, 256)
-    return WINDOW_TITLE.lower() in buf.value.lower()
+    def center_cursor():
+        left, top, width, height = window_area()
+        user32.SetCursorPos(left + width // 2, top + height // 2)
 
+    def set_process_dpi_aware():
+        set_process_dpi_aware()
 
-def window_area():
-    """Left, top, width, height of the window in front, without its title bar."""
-    hwnd = user32.GetForegroundWindow()
-    rect, origin = wintypes.RECT(), wintypes.POINT(0, 0)
-    user32.GetClientRect(hwnd, ctypes.byref(rect))
-    user32.ClientToScreen(hwnd, ctypes.byref(origin))
-    return origin.x, origin.y, rect.right, rect.bottom
-
-
-def game_area():
-    """Same, but None if Roblox is not in front or too small to capture."""
-    if not roblox_focused():
-        return None
-    area = window_area()
-    return area if min(area[2:]) >= 10 else None
+else:
+    raise RuntimeError(
+        "This application currently supports Windows and macOS."
+    )
 
 
 # ---------------- camera control ----------------
@@ -295,8 +325,7 @@ def handle(m):
                       or m["shake"] or m["ois"] or wob_x or wob_y or s.glide_x or s.glide_y)
     if want_right != s.right:
         if want_right:           # the click must land inside the game
-            left, top, width, height = window_area()
-            user32.SetCursorPos(left + width // 2, top + height // 2)
+            center_cursor()
         mouse(RIGHT_DOWN if want_right else RIGHT_UP)
         s.right = want_right
 
@@ -445,7 +474,13 @@ def local_ip():
 
 
 def usb_ip(report=None):
-    """The PC's address on a USB-tethered phone, or None."""
+    """The PC's address on a USB-tethered phone, or None.
+
+    Windows adapter parsing is retained. On macOS, Wi-Fi is discovered by
+    local_ip(); USB-tethered interfaces are not guessed automatically.
+    """
+    if sys.platform == "darwin":
+        return None
     if report is None:
         try:
             report = subprocess.run(["ipconfig", "/all"], capture_output=True, text=True,
